@@ -232,6 +232,8 @@ struct proc {
     int is_fb_server;
     int ncaps;
     struct proc_cap caps[MAX_PROC_CAPS];
+    uint32_t fsuid;
+    uint32_t fsgid;
 };
 extern struct proc ptable[NPROC];
 extern volatile uint64_t ticks;

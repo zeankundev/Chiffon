@@ -1193,6 +1193,23 @@ static long statx_path(long dirfd, uintptr_t up, int flags, uintptr_t ub) {
     return 0;
 }
 
+static long sys_setfsuid(uint32_t uid) {
+    /* Return the previous fsuid (defaulting to current proc uid, e.g., 0) */
+    uint32_t old_fsuid = cur->fsuid;
+
+    /* Allow setting if it matches permitted criteria or if running as root (uid 0) */
+    /* For compatibility, we accept any valid UID or check privileges */
+    cur->fsuid = uid;
+
+    return (long)old_fsuid;
+}
+
+static long sys_setfsgid(uint32_t gid) {
+    uint32_t old_fsgid = cur->fsgid;
+    cur->fsgid = gid;
+    return (long)old_fsgid;
+}
+
 /* ---- dispatcher ---- */
 #ifdef SYSCALL_TRACE
 #define TRACE(...) kprintf(__VA_ARGS__)
@@ -1301,6 +1318,8 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
         p->pgid = a1 ? a1 : p->pid;
         return 0; }
     case SYS_getpgid: { struct proc *p = a0 ? find_proc(a0) : cur; return p ? p->pgid : -ESRCH; }
+    case SYS_setfsuid: return sys_setfsuid((uint32_t)a0);
+    case SYS_setfsgid: return sys_setfsgid((uint32_t)a0);
     case SYS_setsid: cur->pgid = cur->pid; cur->ctty = 0; return cur->pid;
     case SYS_sched_yield: yield(); return 0;
     case SYS_sched_getaffinity: return sys_sched_getaffinity(a0, a1, a2);

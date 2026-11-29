@@ -75,6 +75,8 @@
 #define SYS_getpgrp 111
 #define SYS_setsid 112
 #define SYS_getpgid 121
+#define SYS_setfsuid 122
+#define SYS_setfsgid 123
 #define SYS_sigaltstack 131
 #define SYS_mknod 133
 #define SYS_arch_prctl 158
