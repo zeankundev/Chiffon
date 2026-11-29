@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "net.h"
+#include "cpuinfo.h"
 
 static int listed[NPROC];
 
@@ -28,11 +29,63 @@ void procfs_refresh(void) {
     put("/proc/version", "Chiffon " VERSION " (" ARCH_NAME ")\n");
     /* CPU IDs need not be contiguous after a partial secondary startup. */
     {
-        char cpuinfo[MAX_CPUS * 32];
+        static char cpuinfo[MAX_CPUS * 512];
         size_t used = 0;
-        for (int i = 0; i < MAX_CPUS; i++)
-            if (cpus[i].online)
-                used += ksnprintf(cpuinfo + used, sizeof cpuinfo - used, "processor\t: %d\n\n", i);
+        for (int i = 0; i < MAX_CPUS; i++) {
+            if (!cpus[i].online) continue;
+            const struct cpu_ident *c = cpu_ident_get(i);
+            char flags[256];
+            if (c) cpu_ident_flags(i, flags, sizeof flags); else flags[0] = 0;
+            size_t room = sizeof cpuinfo - used;
+            const char *vendor = c ? c->vendor : "unknown";
+            const char *model = c && c->model_name[0] ? c->model_name : "unknown";
+            uint32_t mhz = c ? c->mhz : 0;
+            uint32_t cache = c ? (c->cache_l3_kb ? c->cache_l3_kb : c->cache_l2_kb) : 0;
+            uint32_t cores = c ? c->cores_per_pkg : 0;
+#if ARCH_X86_64
+            uint32_t apic = c ? c->apic_or_mpidr : 0;
+            used += ksnprintf(cpuinfo + used, room,
+                "processor\t: %d\n"
+                "vendor_id\t: %s\n"
+                "cpu family\t: %u\n"
+                "model\t\t: %u\n"
+                "model name\t: %s\n"
+                "stepping\t: %u\n"
+                "cpu MHz\t\t: %u.000\n"
+                "cache size\t: %u KB\n"
+                "physical id\t: 0\n"
+                "siblings\t: %u\n"
+                "core id\t\t: %d\n"
+                "cpu cores\t: %u\n"
+                "apicid\t\t: %u\n"
+                "flags\t\t: %s\n"
+                "bogomips\t: 0.00\n\n",
+                i, vendor, c ? c->family : 0, c ? c->model : 0, model,
+                c ? c->stepping : 0, mhz, cache, cores, i, cores, apic, flags);
+#else
+            /* aarch64 names a CPU by its MIDR implementer and part, as Linux does */
+            used += ksnprintf(cpuinfo + used, room,
+                "processor\t: %d\n"
+                "BogoMIPS\t: 0.00\n"
+                "CPU implementer\t: 0x%x\n"
+                "CPU architecture: 8\n"
+                "CPU variant\t: 0x%x\n"
+                "CPU part\t: 0x%x\n"
+                "CPU revision\t: %u\n"
+                "model name\t: %s\n"
+                "vendor\t\t: %s\n"
+                "cpu MHz\t\t: %u.000\n"
+                "cache size\t: %u KB\n"
+                "siblings\t: %u\n"
+                "core id\t\t: %d\n"
+                "flags\t\t: %s\n\n",
+                i, c ? c->family : 0, c ? (c->stepping >> 4) : 0, c ? c->model : 0,
+                c ? (c->stepping & 0xF) : 0, model, vendor, mhz, cache, cores, i, flags);
+#endif
+            /* ksnprintf reports the length it wanted: clamp to what was actually stored */
+            if (used >= sizeof cpuinfo) { used = sizeof cpuinfo - 1; break; }
+        }
+        cpuinfo[used] = 0;
         put("/proc/cpuinfo", cpuinfo);
     }
     {

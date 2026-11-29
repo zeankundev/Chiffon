@@ -1,5 +1,6 @@
 /* SMP: per-CPU state, the big kernel lock, IPIs, and secondary CPU bring-up.  See include/smp.h. */
 #include "kernel.h"
+#include "cpuinfo.h"
 
 #if ARCH_AARCH64
 extern char secondary_start[];            /* boot.S: physical entry point for PSCI CPU_ON */
@@ -33,6 +34,7 @@ void smp_bsp_init(void) {
     __asm__ volatile("msr tpidr_el1, %0" :: "r"(&cpus[0]));
 #endif
     for (int i = 0; i < MAX_CPUS; i++) cpus[i].id = i;
+    cpu_ident_probe(0);
     cpus[0].online = 1;
     klock_enter();                        /* kmain runs under the lock until the scheduler starts */
 }
@@ -88,6 +90,7 @@ void secondary_main(uint64_t id) {
     __asm__ volatile("msr vbar_el1, %0; msr cntkctl_el1, %1; isb" :: "r"((uint64_t)vectors), "r"((uint64_t)2));
     klock_enter();
     board_secondary_init((int)id);
+    cpu_ident_probe((int)id);
     cpus[id].online = 1;
     ncpus++;
     kprintf("cpu %lu online (%d CPUs online)\n", (unsigned long)id, ncpus);
