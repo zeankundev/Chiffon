@@ -6,14 +6,38 @@
 #endif
 static struct node **nodes;
 static uint32_t next_ino = 1;
+static const char *root_fstype = "rootfs";
+
+/* The flat VFS supports disjoint tmpfs overlays. Covered nodes keep their slots
+ * so unmount never needs to allocate and journal compaction can still see them. */
+static struct tmp_mount {
+    char target[PATH_MAX], source[PATH_MAX];
+    struct node *root;
+    unsigned long flags;
+    size_t size_limit, inode_limit, bytes, inodes, open_files;
+} mounts[8];
+
+static int at_or_under(const char *path, const char *target) {
+    size_t len = strlen(target);
+    return !strncmp(path, target, len) && (!path[len] || path[len] == '/');
+}
+
+static struct tmp_mount *tmp_mount_for(const char *path) {
+    for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; i++)
+        if (mounts[i].target[0] && at_or_under(path, mounts[i].target)) return &mounts[i];
+    return 0;
+}
+
 int vfs_ready(void) { return nodes != 0; }
 
 struct node *node_find(const char *abs) {
     for (int i = 0; i < MAXNODES; i++)
-        if (nodes[i] && !strcmp(nodes[i]->path, abs)) return nodes[i];
+        if (nodes[i] && !nodes[i]->covered && !strcmp(nodes[i]->path, abs)) return nodes[i];
     return 0;
 }
 struct node *node_create(const char *abs, uint32_t mode) {
+    struct tmp_mount *mount = tmp_mount_for(abs);
+    if (mount && mount->inodes >= mount->inode_limit) return 0;
     int slot = -1;
     for (int i = 0; i < MAXNODES; i++) if (!nodes[i]) { slot = i; break; }
     if (slot < 0) return 0;
@@ -22,11 +46,20 @@ struct node *node_create(const char *abs, uint32_t mode) {
     if (!n || !p) { kfree(n); kfree(p); return 0; }
     memset(n, 0, sizeof *n);
     strlcpy(p, abs, strlen(abs) + 1);
-    n->path = p; n->mode = mode; n->ino = next_ino++; n->mtime = 1700000000 + ticks / HZ;
+    n->path = p; n->mode = mode; n->ino = next_ino++; n->mtime = clock_realtime_seconds();
+    if (mount) {
+        n->mount = mount;
+        n->readonly = !!(mount->flags & VFS_MS_RDONLY);
+        mount->inodes++;
+    }
     nodes[slot] = n;
     return n;
 }
 static void node_free(struct node *n) {
+    if (n->mount) {
+        n->mount->bytes -= n->cap;
+        n->mount->inodes--;
+    }
     if (!n->is_static) kfree(n->data);
     kfree(n->path);
     kfree(n);
@@ -93,6 +126,7 @@ int vfs_each_node(int (*fn)(struct node *, void *), void *ctx) {
 
 void vfs_mark_base(void) {
     if (!nodes) return;
+    root_fstype = "ext4";    /* the disk root uses the ext2/3/4 reader */
     for (int i = 0; i < MAXNODES; i++)
         if (nodes[i]) nodes[i]->base = 1;
 }
@@ -105,7 +139,7 @@ static void pop_comp(char *res) {
 /* Canonicalise a path (cwd-relative or absolute), following symlinks. */
 int vfs_resolve(const char *in, int follow_last, char *out) {
     char work[PATH_MAX * 2], res[PATH_MAX], nw[PATH_MAX * 2];
-    int links = 0;
+    int links = 0, refreshed_proc = 0;
     if (!in[0]) return -ENOENT;
     if (in[0] == '/') {
         if (strlcpy(work, in, sizeof work) >= sizeof work) return -ENAMETOOLONG;
@@ -116,7 +150,6 @@ int vfs_resolve(const char *in, int follow_last, char *out) {
             strlcat(work, in, sizeof work) >= sizeof work) return -ENAMETOOLONG;
     }
     strlcpy(res, "/", sizeof res);
-    if (!strncmp(work, "/proc", 5)) procfs_refresh();
     const char *p = work;
     while (*p) {
         while (*p == '/') p++;
@@ -131,6 +164,10 @@ int vfs_resolve(const char *in, int follow_last, char *out) {
         if (rl > 1) res[rl++] = '/';
         memcpy(res + rl, p, len); res[rl + len] = 0;
         p = e;
+        if (!refreshed_proc && !strcmp(res, "/proc")) {
+            procfs_refresh();
+            refreshed_proc = 1;
+        }
         const char *q = p; while (*q == '/') q++;
         int last = (*q == 0);
         int trailing_slash = last && q != p;
@@ -139,8 +176,13 @@ int vfs_resolve(const char *in, int follow_last, char *out) {
             if (++links > 16) return -ELOOP;
             char tgt[PATH_MAX];
             if (n->size >= sizeof tgt) return -ENAMETOOLONG;
-            size_t tl = n->size;
-            memcpy(tgt, n->data, tl); tgt[tl] = 0;
+            if (cur && !strcmp(res, "/proc/self")) {
+                ksnprintf(tgt, sizeof tgt, "%d", cur->tgid);
+            } else {
+                memcpy(tgt, n->data, n->size);
+                tgt[n->size] = 0;
+            }
+            size_t tl = strlen(tgt);
             if (!tl) return -ENOENT;
             if (tgt[0] == '/') strlcpy(res, "/", sizeof res); else pop_comp(res);
             strlcpy(nw, tgt, sizeof nw);
@@ -175,17 +217,62 @@ static int node_make_dynamic(struct node *n) {
     n->data = d; n->cap = cap; n->is_static = 0;
     return 0;
 }
-static ssize_t node_write(struct node *n, size_t off, const void *buf, size_t len) {
-    if (len > (size_t)-1 - off) return -ENOMEM;
+static int node_reserve(struct node *n, size_t size) {
     int r = node_make_dynamic(n);
     if (r) return r;
-    if (off + len > n->cap) {
-        size_t nc = off + len;
-        if (nc <= ((size_t)-1 - 256) / 2) nc = nc * 2 + 256;
-        uint8_t *d = krealloc(n->data, nc);
-        if (!d) return -ENOMEM;
-        n->data = d; n->cap = nc;
+    if (size <= n->cap) return 0;
+    size_t cap = size;
+    if (cap <= (SIZE_MAX - 256) / 2) cap = cap * 2 + 256;
+    if (n->mount) {
+        size_t available = n->mount->size_limit - n->mount->bytes;
+        if (size - n->cap > available) return -ENOSPC;
+        if (cap - n->cap > available) cap = size;
     }
+    uint8_t *d = krealloc(n->data, cap);
+    if (!d) return -ENOMEM;
+    if (n->mount) n->mount->bytes += cap - n->cap;
+    n->data = d;
+    n->cap = cap;
+    return 0;
+}
+
+int vfs_copy_contents(struct node *dst, struct node *src) {
+    if (src->lazy && node_load(src)) return -EIO;
+    if (!src->size) return 0;
+    int r = node_reserve(dst, src->size);
+    if (r) return r;
+    memcpy(dst->data, src->data, src->size);
+    dst->size = src->size;
+    return 0;
+}
+
+int vfs_truncate(struct node *n, size_t size) {
+    if (n->readonly) return -EROFS;
+    if (S_ISDIR(n->mode)) return -EISDIR;
+    if ((n->mode & S_IFMT) != S_IFREG) return -EINVAL;
+    if (size > n->size) {
+        int r = node_reserve(n, size);
+        if (r) return r;
+        memset(n->data + n->size, 0, size - n->size);
+    } else if (!size) {
+        if (!n->is_static) kfree(n->data);
+        if (n->mount) n->mount->bytes -= n->cap;
+        n->data = 0;
+        n->cap = 0;
+        n->is_static = n->lazy = 0;
+    } else if (n->lazy && node_load(n)) {
+        return -EIO;
+    }
+    n->size = size;
+    n->mtime = clock_realtime_seconds();
+    persist_touch(n);
+    return 0;
+}
+
+static ssize_t node_write(struct node *n, size_t off, const void *buf, size_t len) {
+    if (len > SIZE_MAX - off) return -ENOMEM;
+    int r = node_reserve(n, off + len);
+    if (r) return r;
     if (off > n->size) memset(n->data + n->size, 0, off - n->size);
     memcpy(n->data + off, buf, len);
     if (off + len > n->size) n->size = off + len;
@@ -210,7 +297,7 @@ static ssize_t pipe_read(struct pipe *p, void *buf, size_t n) {
     uint8_t *b = buf;
     while (p->wr == p->rd) {
         if (!p->writers) return 0;
-        if (cur->killed) return -EINTR;
+        if (proc_signal_pending()) return -EINTR;
         sleep_on(p);
     }
     size_t got = 0;
@@ -223,7 +310,7 @@ static ssize_t pipe_write(struct pipe *p, const void *buf, size_t n) {
     while (put < n) {
         if (!p->readers) { proc_signal(cur, 13); return put ? (ssize_t)put : -EPIPE; }
         if (p->wr - p->rd == sizeof p->buf) {
-            if (cur->killed) return -EINTR;
+            if (proc_signal_pending()) return -EINTR;
             wakeup(p); sleep_on(p); continue;
         }
         p->buf[p->wr++ % sizeof p->buf] = b[put++];
@@ -240,6 +327,7 @@ int file_close(struct file *f) {
     if (f->type == F_NODE && f->node) {
         struct node *n = f->node;
         r = persist_flush(n);
+        if (n->mount) n->mount->open_files--;
         if (--n->refs == 0 && n->unlinked) node_free(n);
     }
     if (f->type == F_SOCKET && f->sock) sock_close(f->sock);
@@ -254,7 +342,9 @@ int file_close(struct file *f) {
 
 int vfs_open(const char *path, int flags, int mode, struct file **out) {
     char abs[PATH_MAX];
-    int r = vfs_resolve(path, 1, abs);
+    if (flags & O_PATH) flags &= O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC;
+    int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
+    int r = vfs_resolve(path, follow, abs);
     if (r) return r;
     struct node *n = node_find(abs);
     int created = 0;
@@ -262,6 +352,7 @@ int vfs_open(const char *path, int flags, int mode, struct file **out) {
         size_t path_len = strlen(path);
         if (path_len && path[path_len - 1] == '/') return -ENOENT;
         if (!(flags & O_CREAT)) return -ENOENT;
+        if (flags & O_DIRECTORY) return -EINVAL;
         char par[PATH_MAX];
         strlcpy(par, abs, sizeof par); pop_comp(par);
         struct node *pn = node_find(par);
@@ -271,6 +362,8 @@ int vfs_open(const char *path, int flags, int mode, struct file **out) {
         if (!n) return -ENOMEM;
         created = 1;
     } else if ((flags & O_CREAT) && (flags & O_EXCL)) return -EEXIST;
+    if (S_ISLNK(n->mode) && !(flags & O_PATH)) return -ELOOP;
+    if ((flags & O_DIRECTORY) && !S_ISDIR(n->mode)) return -ENOTDIR;
     if (S_ISDIR(n->mode) && (flags & O_ACCMODE)) return -EISDIR;
     if (n->readonly && ((flags & O_ACCMODE) || (flags & O_TRUNC))) return -EROFS;
     struct file *f = kmalloc(sizeof *f);
@@ -279,14 +372,12 @@ int vfs_open(const char *path, int flags, int mode, struct file **out) {
         return -ENOMEM;
     }
     if ((flags & O_TRUNC) && (n->mode & S_IFMT) == S_IFREG) {
-        if (n->is_static) { n->data = 0; n->cap = 0; n->is_static = 0; }
-        n->lazy = 0;
-        n->size = 0;
-        persist_touch(n);
+        vfs_truncate(n, 0);
     }
     memset(f, 0, sizeof *f);
     f->type = F_NODE; f->refs = 1; f->flags = flags; f->node = n;
     n->refs++;
+    if (n->mount) n->mount->open_files++;
     *out = f;
     if (created) persist_node_created(n);
     return 0;
@@ -296,6 +387,7 @@ ssize_t file_read(struct file *f, void *buf, size_t n) {
     if (f->type == F_PIPE_R) return pipe_read(f->pipe, buf, n);
     if (f->type == F_SOCKET) return sock_read(f, buf, n);
     if (f->type != F_NODE) return -EBADF;
+    if (f->flags & O_PATH) return -EBADF;
     struct node *nd = f->node;
     if (S_ISDIR(nd->mode)) return -EISDIR;
     switch (nd->dev) {
@@ -304,6 +396,11 @@ ssize_t file_read(struct file *f, void *buf, size_t n) {
         return n;
     }
     case DEV_NULL: return 0;
+    case DEV_KMSG: {
+        size_t got = console_log_read(buf, n, f->off, 0);
+        f->off += got;
+        return got;
+    }
     case DEV_ZERO: memset(buf, 0, n); return n;
     case DEV_TTY: {
         int m = tty_resolve(nd->minor);
@@ -323,6 +420,7 @@ ssize_t file_write(struct file *f, const void *buf, size_t n) {
     if (f->type == F_PIPE_W) return pipe_write(f->pipe, buf, n);
     if (f->type == F_SOCKET) return sock_write(f, buf, n);
     if (f->type != F_NODE) return -EBADF;
+    if (f->flags & O_PATH) return -EBADF;
     struct node *nd = f->node;
     if (S_ISDIR(nd->mode)) return -EISDIR;
     if (nd->readonly) return -EROFS;
@@ -334,10 +432,15 @@ ssize_t file_write(struct file *f, const void *buf, size_t n) {
     }
     case DEV_FB: { ssize_t r = fb_write(f->off, buf, n); if (r > 0) f->off += r; return r; }
     case DEV_INPUT: return -EINVAL;
+    case DEV_KMSG: return -EPERM;
     }
     if (f->flags & O_APPEND) f->off = nd->size;
     ssize_t r = node_write(nd, f->off, buf, n);
-    if (r > 0) { f->off += r; persist_touch(nd); }
+    if (r > 0) {
+        f->off += r;
+        nd->mtime = clock_realtime_seconds();
+        persist_touch(nd);
+    }
     return r;
 }
 int file_readable(struct file *f) {
@@ -370,6 +473,7 @@ static const char *child_name(const char *dir, const char *path) {
 }
 int file_getdents(struct file *f, void *buf, size_t n) {
     if (f->type != F_NODE || !S_ISDIR(f->node->mode)) return -ENOTDIR;
+    if (f->flags & O_PATH) return -EBADF;
     uint8_t *out = buf; size_t used = 0;
     for (;;) {
         const char *name = 0; uint32_t mode = S_IFDIR, ino = 1;
@@ -379,7 +483,10 @@ int file_getdents(struct file *f, void *buf, size_t n) {
         else {
             size_t k = idx - 2;
             while (k < MAXNODES) {
-                if (nodes[k] && (name = child_name(f->node->path, nodes[k]->path))) { mode = nodes[k]->mode; ino = nodes[k]->ino; break; }
+                if (nodes[k] && nodes[k]->covered == f->node->covered &&
+                    (name = child_name(f->node->path, nodes[k]->path))) {
+                    mode = nodes[k]->mode; ino = nodes[k]->ino; break;
+                }
                 k++;
             }
             if (k >= MAXNODES) break;
@@ -565,6 +672,9 @@ void vfs_finish(void) {
     }
     mkdev("/dev/null", DEV_NULL, 0); mkdev("/dev/zero", DEV_ZERO, 0);
     mkdev("/dev/urandom", DEV_RANDOM, 0); mkdev("/dev/random", DEV_RANDOM, 0);
+    mkdev("/dev/kmsg", DEV_KMSG, 0);
+    struct node *kmsg = node_find("/dev/kmsg");
+    if (kmsg) kmsg->mode = S_IFCHR | 0440;
     if (fb_primary()) { mkdev("/dev/fb0", DEV_FB, 0); struct node *fn = node_find("/dev/fb0"); if (fn) fn->size = fb_primary()->info.size; }
     if (!node_find("/dev")) node_create("/dev", S_IFDIR | 0755);
     if (!node_find("/dev/input")) node_create("/dev/input", S_IFDIR | 0755);
@@ -577,7 +687,7 @@ void vfs_finish(void) {
 /* ---- extra namespace operations ---- */
 int node_is_empty_dir(struct node *d) {
     for (int i = 0; i < MAXNODES; i++)
-        if (nodes[i] && child_name(d->path, nodes[i]->path)) return 0;
+        if (nodes[i] && nodes[i]->covered == d->covered && child_name(d->path, nodes[i]->path)) return 0;
     return 1;
 }
 int vfs_rename(const char *from, const char *to) {
@@ -586,6 +696,10 @@ int vfs_rename(const char *from, const char *to) {
     if (!strcmp(from, to)) return 0;
     struct node *t = node_find(to);
     size_t fl = strlen(from);
+    if (vfs_is_mountpoint(n) || (t && vfs_is_mountpoint(t))) return -EBUSY;
+    if (n->mount != tmp_mount_for(to)) return -EXDEV;
+    for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; i++)
+        if (mounts[i].root && at_or_under(mounts[i].target, from)) return -EBUSY;
     if (S_ISDIR(n->mode) && !strncmp(to, from, fl) && to[fl] == '/') return -EINVAL;
     if (t) {
         if (S_ISDIR(t->mode) != S_ISDIR(n->mode)) return S_ISDIR(t->mode) ? -EISDIR : -ENOTDIR;
@@ -600,7 +714,7 @@ int vfs_rename(const char *from, const char *to) {
     size_t tl = strlen(to);
     for (int i = 0; i < MAXNODES; i++) {
         struct node *c = nodes[i];
-        if (!c || (c != n && !(S_ISDIR(n->mode) && !strncmp(c->path, from, fl) && c->path[fl] == '/'))) continue;
+        if (!c || c->covered || (c != n && !(S_ISDIR(n->mode) && !strncmp(c->path, from, fl) && c->path[fl] == '/'))) continue;
         size_t len = tl + strlen(c->path + fl) + 1;
         if (len > PATH_MAX) { r = -ENAMETOOLONG; break; }
         struct rename_path *move = kmalloc(sizeof *move);
@@ -628,7 +742,7 @@ int vfs_rename(const char *from, const char *to) {
         }
         kfree(move);
     }
-    if (!r) persist_renamed(from, to);
+    if (!r && !n->mount) persist_renamed(from, to);
     return r;
 }
 int vfs_symlink(const char *target, const char *abs) {
@@ -636,9 +750,255 @@ int vfs_symlink(const char *target, const char *abs) {
     struct node *n = node_create(abs, S_IFLNK | 0777);
     if (!n) return -ENOMEM;
     size_t l = strlen(target);
-    n->data = kmalloc(l + 1); n->cap = l + 1;
-    if (!n->data) { node_unlink(n); return -ENOMEM; }
+    int r = node_reserve(n, l + 1);
+    if (r) { node_unlink(n); return r; }
     memcpy(n->data, target, l); n->size = l;
     persist_node_created(n);
     return 0;
+}
+
+int vfs_mknod(const char *path, uint32_t mode, uint32_t device) {
+    if (node_find(path)) return -EEXIST;
+    unsigned type = mode & S_IFMT;
+    int dev = DEV_NONE, tty_minor = 0;
+    if (type == S_IFCHR) {
+        if (!at_or_under(path, "/dev") || tmp_mount_for(path)) return -EPERM;
+        unsigned major = (device >> 8) & 0xfff;
+        unsigned minor = (device & 0xff) | ((device >> 12) & 0xfff00);
+        if (major == 1 && minor == 3) dev = DEV_NULL;
+        if (major == 1 && minor == 5) dev = DEV_ZERO;
+        if (major == 1 && (minor == 8 || minor == 9)) dev = DEV_RANDOM;
+        if (major == 1 && minor == 11) dev = DEV_KMSG;
+        if (major == 5 && minor == 0) { dev = DEV_TTY; tty_minor = TTY_CTTY_MINOR; }
+        if (major == 5 && minor == 1) { dev = DEV_TTY; tty_minor = TTY_SERIAL_MINOR; }
+        if (major == 4 && minor <= VT_SCREENS) {
+            dev = DEV_TTY;
+            tty_minor = minor ? minor : TTY_ACTIVE_MINOR;
+        }
+        if (!dev) return -ENODEV;
+    } else if (type && type != S_IFREG) {
+        return -EOPNOTSUPP;
+    }
+    struct node *n = node_create(path, (dev ? S_IFCHR : S_IFREG) | (mode & 07777));
+    if (!n) return -ENOMEM;
+    n->dev = dev;
+    n->minor = tty_minor;
+    persist_node_created(n);
+    return 0;
+}
+
+/* ---- runtime mounts ---- */
+static unsigned long proc_flags = VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
+static char proc_source[PATH_MAX] = "proc";
+
+static int mount_number(const char *s, unsigned base, size_t *out, int size_option) {
+    size_t value = 0, scale = 1;
+    const char *start = s;
+    while (*s >= '0' && (unsigned)(*s - '0') < base) {
+        unsigned digit = *s++ - '0';
+        if (value > (SIZE_MAX - digit) / base) return -EINVAL;
+        value = value * base + digit;
+    }
+    if (s == start) return -EINVAL;
+    if (*s) {
+        if (base != 10 || s[1]) return -EINVAL;
+        switch (*s) {
+        case 'k': case 'K': scale = 1024; break;
+        case 'm': case 'M': scale = 1024 * 1024; break;
+        case 'g': case 'G': scale = 1024 * 1024 * 1024; break;
+        case '%':
+            if (!size_option || value > 100) return -EINVAL;
+            *out = pmm_total_count() * PAGE_SIZE / 100 * value;
+            return 0;
+        default: return -EINVAL;
+        }
+    }
+    if (value > SIZE_MAX / scale) return -EINVAL;
+    *out = value * scale;
+    return 0;
+}
+
+static int tmpfs_options(char *data, size_t *mode, size_t *bytes, size_t *inodes) {
+    for (char *option = data; *option;) {
+        char *next = option;
+        while (*next && *next != ',') next++;
+        if (*next) *next++ = 0;
+        int r;
+        if (!strncmp(option, "mode=", 5)) {
+            r = mount_number(option + 5, 8, mode, 0);
+            if (*mode > 07777) return -EINVAL;
+        } else if (!strncmp(option, "size=", 5)) {
+            r = mount_number(option + 5, 10, bytes, 1);
+        } else if (!strncmp(option, "nr_inodes=", 10)) {
+            r = mount_number(option + 10, 10, inodes, 0);
+        } else {
+            return -EINVAL;
+        }
+        if (r) return r;
+        option = next;
+    }
+    return 0;
+}
+
+int vfs_mount_pseudo(const char *target, const char *type, const char *source,
+                     unsigned long flags, char *data) {
+    const unsigned long supported = VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV |
+        VFS_MS_NOEXEC | VFS_MS_REMOUNT | VFS_MS_NOATIME | VFS_MS_NODIRATIME | VFS_MS_SILENT |
+        VFS_MS_RELATIME | VFS_MS_STRICTATIME;
+    if (flags & ~supported) return -EOPNOTSUPP;
+    struct node *dir = node_find(target);
+    if (!dir) return -ENOENT;
+    if (!S_ISDIR(dir->mode)) return -ENOTDIR;
+    if (!strcmp(type, "proc")) {
+        if (strcmp(target, "/proc") || *data) return -EINVAL;
+        proc_flags = flags | VFS_MS_RDONLY | VFS_MS_NOEXEC;
+        strlcpy(proc_source, source, sizeof proc_source);
+        return 0;
+    }
+    if (flags & VFS_MS_REMOUNT) return -EOPNOTSUPP;
+    if (strcmp(type, "tmpfs")) return -ENODEV;
+    if (!strcmp(target, "/") || !strcmp(target, "/dev") ||
+        at_or_under(target, "/proc")) return -EBUSY;
+
+    struct tmp_mount *mount = 0;
+    for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; i++) {
+        if (!mounts[i].root) {
+            if (!mount) mount = &mounts[i];
+        } else if (at_or_under(target, mounts[i].target) ||
+                   at_or_under(mounts[i].target, target)) {
+            return -EBUSY;
+        }
+    }
+    if (!mount) return -ENOSPC;
+    size_t mode = 01777, bytes = pmm_total_count() * PAGE_SIZE / 2, inodes = MAXNODES;
+    int r = tmpfs_options(data, &mode, &bytes, &inodes);
+    if (r) return r;
+    strlcpy(mount->target, target, sizeof mount->target);
+    strlcpy(mount->source, source, sizeof mount->source);
+    mount->flags = flags;
+    mount->size_limit = bytes ? bytes : SIZE_MAX;
+    mount->inode_limit = inodes ? inodes : MAXNODES;
+    mount->root = node_create(target, S_IFDIR | mode);
+    if (!mount->root) {
+        memset(mount, 0, sizeof *mount);
+        return -ENOSPC;
+    }
+    for (int i = 0; i < MAXNODES; i++)
+        if (nodes[i] && nodes[i] != mount->root && at_or_under(nodes[i]->path, target))
+            nodes[i]->covered = 1;
+    return 0;
+}
+
+int vfs_unmount_pseudo(const char *target, int flags) {
+    if (flags & ~8) return -EOPNOTSUPP;  /* UMOUNT_NOFOLLOW is handled during lookup */
+    if (!strcmp(target, "/") || !strcmp(target, "/proc")) return -EBUSY;
+    struct tmp_mount *mount = tmp_mount_for(target);
+    if (!mount || strcmp(target, mount->target)) return -EINVAL;
+    if (mount->open_files) return -EBUSY;
+    for (int i = 0; i < NPROC; i++)
+        if (ptable[i].state != P_UNUSED && ptable[i].state != P_ZOMBIE &&
+            at_or_under(ptable[i].cwd, target)) return -EBUSY;
+    for (int i = 0; i < MAXNODES; i++) {
+        struct node *n = nodes[i];
+        if (!n) continue;
+        if (n->mount == mount) {
+            nodes[i] = 0;
+            node_free(n);
+        } else if (n->covered && at_or_under(n->path, target)) {
+            n->covered = 0;
+        }
+    }
+    memset(mount, 0, sizeof *mount);
+    return 0;
+}
+
+int vfs_is_mountpoint(const struct node *n) {
+    return (n->mount && n->mount->root == n) ||
+           !strcmp(n->path, "/proc") || !strcmp(n->path, "/");
+}
+
+int vfs_same_mount(const struct node *n, const char *path) {
+    return n->mount == tmp_mount_for(path);
+}
+
+int vfs_noexec(const struct node *n) {
+    if (n->mount) return !!(n->mount->flags & VFS_MS_NOEXEC);
+    return at_or_under(n->path, "/proc");
+}
+
+void vfs_statfs(const struct node *n, struct vfs_statfs *info) {
+    memset(info, 0, sizeof *info);
+    info->block_size = info->fragment_size = PAGE_SIZE;
+    info->name_max = PATH_MAX - 1;
+    const unsigned long stat_flags = VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
+    if (n && n->mount) {
+        const struct tmp_mount *mount = n->mount;
+        size_t bytes = mount->size_limit;
+        if (bytes == SIZE_MAX) bytes = pmm_total_count() * PAGE_SIZE;
+        info->type = 0x01021994; /* TMPFS_MAGIC */
+        info->blocks = bytes / PAGE_SIZE + (bytes % PAGE_SIZE != 0);
+        info->blocks_free = info->blocks_available =
+            mount->bytes < bytes ? (bytes - mount->bytes) / PAGE_SIZE : 0;
+        info->files = mount->inode_limit > MAXNODES ? MAXNODES : mount->inode_limit;
+        info->files_free = info->files - mount->inodes;
+        info->flags = mount->flags & stat_flags;
+    } else if (n && at_or_under(n->path, "/proc")) {
+        info->type = 0x9fa0; /* PROC_SUPER_MAGIC */
+        info->flags = proc_flags & stat_flags;
+    } else {
+        info->type = root_fstype[0] == 'e' ? 0xef53 : 0x858458f6;
+        info->blocks = 262144;
+        info->blocks_free = info->blocks_available = 200000;
+        info->files = 100000;
+        info->files_free = 80000;
+    }
+}
+
+static void mount_escape(char *out, const char *in) {
+    for (; *in; in++) {
+        switch (*in) {
+        case ' ':   memcpy(out, "\\040", 4); out += 4; break;
+        case '\t':  memcpy(out, "\\011", 4); out += 4; break;
+        case '\n':  memcpy(out, "\\012", 4); out += 4; break;
+        case '\\': memcpy(out, "\\134", 4); out += 4; break;
+        default: *out++ = *in; break;
+        }
+    }
+    *out = 0;
+}
+
+static size_t mount_line(char *out, size_t len, int detailed, unsigned id,
+                         const char *source, const char *path, const char *type,
+                         unsigned long flags) {
+    char src[PATH_MAX * 4], target[PATH_MAX * 4], options[80];
+    mount_escape(src, source);
+    mount_escape(target, path);
+    ksnprintf(options, sizeof options, "%s%s%s%s%s%s%s%s",
+              flags & VFS_MS_RDONLY ? "ro" : "rw",
+              flags & VFS_MS_NOSUID ? ",nosuid" : "", flags & VFS_MS_NODEV ? ",nodev" : "",
+              flags & VFS_MS_NOEXEC ? ",noexec" : "", flags & VFS_MS_NOATIME ? ",noatime" : "",
+              flags & VFS_MS_NODIRATIME ? ",nodiratime" : "",
+              flags & VFS_MS_RELATIME ? ",relatime" : "",
+              flags & VFS_MS_STRICTATIME ? ",strictatime" : "");
+    if (detailed)
+        return ksnprintf(out, len, "%u 1 0:%u / %s %s - %s %s %s\n",
+                         id, id, target, options, type, src, options);
+    return ksnprintf(out, len, "%s %s %s %s 0 0\n", src, target, type, options);
+}
+
+char *vfs_mount_report(int detailed) {
+    size_t cap = 512;
+    for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; i++)
+        if (mounts[i].root)
+            cap += 4 * (strlen(mounts[i].source) + strlen(mounts[i].target)) + 224;
+    cap += 4 * strlen(proc_source);
+    char *buf = kmalloc(cap);
+    if (!buf) return 0;
+    size_t n = mount_line(buf, cap, detailed, 1, root_fstype, "/", root_fstype, 0);
+    n += mount_line(buf + n, cap - n, detailed, 2, proc_source, "/proc", "proc", proc_flags);
+    for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; i++)
+        if (mounts[i].root)
+            n += mount_line(buf + n, cap - n, detailed, i + 3, mounts[i].source,
+                            mounts[i].target, "tmpfs", mounts[i].flags);
+    return buf;
 }

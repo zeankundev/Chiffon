@@ -5,21 +5,47 @@
 static int listed[NPROC];
 
 static void put(const char *path, const char *text) {
+    size_t l = strlen(text);
+    uint8_t *copy = kmalloc(l + 1);
+    if (!copy) return;
+    memcpy(copy, text, l + 1);
     struct node *n = node_find(path);
     if (!n) n = node_create(path, S_IFREG | 0444);
-    if (!n) return;
-    size_t l = strlen(text);
+    if (!n) { kfree(copy); return; }
     if (!n->is_static) kfree(n->data);
-    n->data = kmalloc(l + 1); n->is_static = 0;
-    if (!n->data) { n->size = n->cap = 0; return; }
-    memcpy(n->data, text, l); n->size = l; n->cap = l + 1;
+    n->data = copy; n->is_static = 0;
+    n->size = l; n->cap = l + 1;
     n->mode = S_IFREG | 0444;
+    n->readonly = 1;
 }
 static void drop(const char *path) { struct node *n = node_find(path); if (n) node_unlink(n); }
 
+static void proc_link(const char *path, const char *target) {
+    struct node *n = node_find(path);
+    if (!n) {
+        if (vfs_symlink(target, path)) return;
+        n = node_find(path);
+    }
+    n->readonly = 1;
+}
+
+static void proc_dir(const char *path) {
+    struct node *n = node_find(path);
+    if (!n) n = node_create(path, S_IFDIR | 0555);
+    if (n) n->readonly = 1;
+}
+
 void procfs_refresh(void) {
     char buf[640], path[64];
-    if (!node_find("/proc")) node_create("/proc", S_IFDIR | 0555);
+    proc_dir("/proc");
+    for (int detailed = 0; detailed <= 1; detailed++) {
+        char *report = vfs_mount_report(detailed);
+        if (!report) continue;
+        put(detailed ? "/proc/mountinfo" : "/proc/mounts", report);
+        kfree(report);
+    }
+    proc_link("/proc/self", ".");
+    put("/proc/filesystems", "nodev\tproc\nnodev\ttmpfs\n\text4\n");
     ksnprintf(buf, sizeof buf, "%lu.%02lu %lu.00\n", (unsigned long)(ticks / HZ), (unsigned long)(ticks % HZ), (unsigned long)(ticks / HZ));
     put("/proc/uptime", buf);
     put("/proc/loadavg", "0.00 0.00 0.00 1/1 1\n");
@@ -94,7 +120,7 @@ void procfs_refresh(void) {
         kbd_sources_dump(big, sizeof big); put("/proc/keyboards", big);
         ipc_dump(big, sizeof big); put("/proc/ipc", big);
         fb_dump(big, sizeof big); put("/proc/fb", big);
-        if (!node_find("/proc/net")) node_create("/proc/net", S_IFDIR | 0555);
+        proc_dir("/proc/net");
         net_proc_dev(big, sizeof big); put("/proc/net/dev", big);
         net_dump(big, sizeof big); put("/proc/net/chiffon", big);
     }
@@ -108,7 +134,11 @@ void procfs_refresh(void) {
         unsigned long vsz = 0;
         if (p->mm) for (int v = 0; v < p->mm->nvma; v++) vsz += p->mm->vma[v].end - p->mm->vma[v].start;
         ksnprintf(path, sizeof path, "/proc/%d", p->pid);
-        if (!node_find(path)) node_create(path, S_IFDIR | 0555);
+        proc_dir(path);
+        ksnprintf(path, sizeof path, "/proc/%d/mounts", p->pid);
+        proc_link(path, "/proc/mounts");
+        ksnprintf(path, sizeof path, "/proc/%d/mountinfo", p->pid);
+        proc_link(path, "/proc/mountinfo");
         ksnprintf(buf, sizeof buf, "%d (%s) %c %d %d %d 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 %lu %lu 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                   p->pid, p->name, st, p->ppid, p->pgid, p->pgid, vsz, vsz / 4096);
         ksnprintf(path, sizeof path, "/proc/%d/stat", p->pid); put(path, buf);
@@ -122,8 +152,11 @@ void procfs_refresh(void) {
         int still = 0;
         for (int j = 0; j < NPROC; j++) if (alive[j] == listed[i]) still = 1;
         if (still) continue;
-        const char *f[] = {"stat", "status", "cmdline"};
-        for (int k = 0; k < 3; k++) { ksnprintf(path, sizeof path, "/proc/%d/%s", listed[i], f[k]); drop(path); }
+        const char *f[] = {"stat", "status", "cmdline", "mounts", "mountinfo"};
+        for (size_t k = 0; k < sizeof f / sizeof f[0]; k++) {
+            ksnprintf(path, sizeof path, "/proc/%d/%s", listed[i], f[k]);
+            drop(path);
+        }
         ksnprintf(path, sizeof path, "/proc/%d", listed[i]); drop(path);
     }
     for (int i = 0; i < NPROC; i++) listed[i] = alive[i];

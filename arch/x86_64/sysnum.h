@@ -14,6 +14,7 @@
 #define SYS_brk 12
 #define SYS_rt_sigaction 13
 #define SYS_rt_sigprocmask 14
+#define SYS_rt_sigreturn 15
 #define SYS_ioctl 16
 #define SYS_readv 19
 #define SYS_writev 20
@@ -29,6 +30,7 @@
 #define SYS_getpid 39
 #define SYS_sendfile 40
 #define SYS_clone 56
+#define SYS_tkill 200
 #define SYS_futex 202
 #define SYS_sched_getaffinity 204
 #define SYS_getcpu 309
@@ -42,6 +44,7 @@
 #define SYS_fcntl 72
 #define SYS_getcwd 79
 #define SYS_chdir 80
+#define SYS_fchdir 81
 #define SYS_rename 82
 #define SYS_mkdir 83
 #define SYS_rmdir 84
@@ -53,13 +56,16 @@
 #define SYS_fdatasync 75
 #define SYS_sync 162
 #define SYS_mount 165
+#define SYS_settimeofday 164
 #define SYS_umount2 166
+#define SYS_sethostname 170
 #define SYS_fchmod 91
 #define SYS_umask 95
 #define SYS_gettimeofday 96
 #define SYS_getrlimit 97
 #define SYS_sysinfo 99
 #define SYS_getuid 102
+#define SYS_syslog 103
 #define SYS_getgid 104
 #define SYS_geteuid 107
 #define SYS_getegid 108
@@ -69,6 +75,7 @@
 #define SYS_setsid 112
 #define SYS_getpgid 121
 #define SYS_sigaltstack 131
+#define SYS_mknod 133
 #define SYS_arch_prctl 158
 #define SYS_reboot 169
 #define SYS_gettid 186
@@ -80,6 +87,7 @@
 #define SYS_exit_group 231
 #define SYS_tgkill 234
 #define SYS_openat 257
+#define SYS_mknodat 259
 #define SYS_mkdirat 258
 #define SYS_newfstatat 262
 #define SYS_unlinkat 263
@@ -132,6 +140,5 @@
 #define SYS_utimensat 280
 
 #define STAT_SIZE 144
-#define SIGACT_SIZE 32
 #define CLONE_CTID_ARG(a3, a4) (a3)
 #define CLONE_TLS_ARG(a3, a4) (a4)

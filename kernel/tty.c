@@ -181,7 +181,7 @@ ssize_t tty_read(int minor, void *buf, size_t n, int nonblock) {
     uint64_t deadline = 0; int timed = 0;
     if (!n) return 0;
     for (;;) {
-        if (cur->killed) return -EINTR;
+        if (proc_signal_pending()) return -EINTR;
         if (kbd_direct(t)) {               /* direct mode: whole key-event records, never line data */
             if (n < sizeof(struct chi_input_event)) return -EINVAL;
             if (t->khead != t->ktail) {

@@ -109,7 +109,7 @@ void trap_c(struct trapframe *tf) {
     int user = TF_FROM_USER(tf);
     if (n >= 32 && n < 48) {                         /* external interrupt: the board handles it */
         board_irq(tf);
-        if (user) check_killed();
+        if (user) proc_user_return(tf);
         return;
     }
     if (user) {

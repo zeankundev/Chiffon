@@ -27,7 +27,7 @@ void arch_init(void) {
 /* ---------------- traps ---------------- */
 void irq_c(struct trapframe *tf) {
     board_irq(tf);                                    /* acknowledge + timer tick are the board's job */
-    if (TF_FROM_USER(tf)) check_killed();
+    if (TF_FROM_USER(tf)) proc_user_return(tf);
 }
 void sync_c(struct trapframe *tf) {
     uint64_t esr, far;

@@ -200,7 +200,7 @@ struct snap { int slot; uint32_t pos; };
 /* Compaction: every changed node (base == 0) as a PUT into the target slot. */
 static int snap_node(struct node *n, void *c) {
     struct snap *s = c;
-    if (n->base || n->dev || !persistable(n->path)) return 0;
+    if (n->mount || n->base || n->dev || !persistable(n->path)) return 0;
     const void *d; uint32_t len;
     int r = payload(n, &d, &len);
     if (r) return r;
@@ -414,12 +414,13 @@ void persist_attach_fs(uint64_t occupied_end, uint64_t fsid) {
 /* ---- hooks called from the VFS and syscalls ---- */
 
 void persist_touch(struct node *n) {
+    if (n->mount) return;
     n->base = 0;
     n->unflushed = 1;
 }
 
 void persist_node_created(struct node *n) {
-    if (P.replaying || !persistable(n->path) || n->dev) return;
+    if (P.replaying || n->mount || !persistable(n->path) || n->dev) return;
     persist_touch(n);
     if (P.on && persist_flush(n)) kprintf("[persist] cannot record creation of %s\n", n->path);
 }
@@ -441,7 +442,7 @@ void persist_renamed(const char *from, const char *to) {
 
 /* Called for each node about to change its path (rename).  The old path must not come back. */
 void persist_moved(struct node *n) {
-    if (!P.on) return;
+    if (!P.on || n->mount) return;
     if (persistable(n->path)) {
         int r = tomb_add(n->path);
         if (r) { P.error = r; kprintf("[persist] cannot track move of %s\n", n->path); }
@@ -450,14 +451,14 @@ void persist_moved(struct node *n) {
 }
 
 void persist_chmod(struct node *n) {
-    if (!persistable(n->path) || n->dev) return;
+    if (n->mount || !persistable(n->path) || n->dev) return;
     n->base = 0;
     if (P.on && !P.replaying && log_rec(REC_CHMOD, n->mode & 07777, n->path, 0, 0))
         kprintf("[persist] cannot record chmod of %s\n", n->path);
 }
 
 int persist_flush(struct node *n) {
-    if (P.replaying || n->unlinked || n->dev ||
+    if (P.replaying || n->mount || n->unlinked || n->dev ||
         (!persistable(n->path) && strcmp(n->path, "/"))) return 0;
     if (P.error) return P.error;
     if (!P.on) return 0;

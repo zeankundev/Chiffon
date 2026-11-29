@@ -28,6 +28,7 @@ typedef long off_t;
 #define EFAULT 14
 #define EBUSY 16
 #define EEXIST 17
+#define EXDEV 18
 #define ENODEV 19
 #define ENOTDIR 20
 #define EISDIR 21
@@ -83,6 +84,15 @@ typedef long off_t;
 #define O_CREAT   0x40
 #define O_EXCL    0x80
 #define O_TRUNC   0x200
+#if ARCH_AARCH64
+#define O_DIRECTORY 0x4000
+#define O_NOFOLLOW  0x8000
+#else
+#define O_DIRECTORY 0x10000
+#define O_NOFOLLOW  0x20000
+#endif
+#define O_PATH 0x200000
+#define O_CLOEXEC 0x80000
 #define O_APPEND  0x400
 #define O_NONBLOCK 0x800
 
@@ -162,7 +172,7 @@ void *krealloc(void *p, size_t n);
 enum { P_UNUSED, P_EMBRYO, P_RUNNABLE, P_RUNNING, P_SLEEPING, P_ZOMBIE };
 
 enum { VMA_RAM, VMA_DEVICE_RW, VMA_DEVICE_RO };
-struct vma { uintptr_t start, end; int dev; };   /* device pages are never freed to the PMM */
+struct vma { uintptr_t start, end; int dev, noexec; };   /* device pages are never freed to the PMM */
 struct mm {
     int refs;
     uintptr_t root;
@@ -173,8 +183,24 @@ struct mm {
 struct file;
 struct filetab { int refs; struct file *f[NOFILE]; };
 
+struct signal_action {
+    uintptr_t handler;
+    unsigned long flags;
+    uintptr_t restorer;
+    uint64_t mask;
+};
+struct signal_frame;
+#define SIG_BIT(sig) (1ULL << ((sig) - 1))
+#define SIG_UNMASKABLE (SIG_BIT(9) | SIG_BIT(19))
+#define SA_SIGINFO 0x00000004UL
+#define SA_RESTORER 0x04000000UL
+#define SA_ONSTACK 0x08000000UL
+#define SA_NODEFER 0x40000000UL
+#define SA_RESETHAND 0x80000000UL
+
 struct proc {
     int pid, ppid, pgid, state, killed, exit_status, umask;
+    int vfork_waiting;
     int tgid;                /* thread group: the pid of the group leader (getpid) */
     int is_thread;           /* a clone(CLONE_THREAD) thread: not a child for wait4 */
     uintptr_t clear_child_tid;   /* CLONE_CHILD_CLEARTID / set_tid_address: zeroed and woken on exit */
@@ -191,7 +217,10 @@ struct proc {
     struct trapframe *tf;
     struct filetab *ft;      /* open files, shared by the threads of a group */
     char cwd[PATH_MAX];
-    uint64_t sigh[65];
+    struct signal_action sigactions[65];
+    uint64_t sigmask, sigpending;
+    struct signal_frame *sigframe;
+    unsigned sigdepth;
     struct arch_uctx uctx;
     char name[16];
     /* IPC: a blocked ipc_call() waits for its reply here */
@@ -207,6 +236,7 @@ struct proc {
 extern struct proc ptable[NPROC];
 extern volatile uint64_t ticks;
 void clock_set_boot_epoch(uint64_t seconds);
+uint64_t clock_realtime_seconds(void);
 
 /* Hybrid driver subsystem */
 int  cap_check(struct proc *p, uint32_t type, uintptr_t val1, size_t val2);
@@ -226,6 +256,7 @@ void wakeup(void *chan);
 struct proc *proc_alloc(void);
 void proc_exit(int wstatus) __attribute__((noreturn));
 int  proc_fork(struct trapframe *tf);
+int  proc_vfork(struct trapframe *tf, uintptr_t stack);
 int  proc_exec(struct proc *p, const char *path, char **kargv, char **kenvp, struct trapframe *tf);
 int  proc_wait(int pid, uintptr_t ustatus, int options);
 int  proc_kill(int pid, int sig);
@@ -235,7 +266,9 @@ extern int init_pid;
 int  proc_spawn_init(const char *path, char **argv, char **envp, const char *console);
 int  proc_spawn_driver_loader(const char *console);
 void init_exited(int wstatus);
-void check_killed(void);
+int  proc_signal_pending(void);
+void proc_user_return(struct trapframe *tf);
+int  proc_sigreturn(struct trapframe *tf);
 int  proc_spawn_console(const char *path, char **argv, char **envp, const char *console);
 int  proc_thread(struct trapframe *tf, unsigned long flags, uintptr_t stack, uintptr_t tls, uintptr_t ctid);
 void proc_exit_group(int wstatus) __attribute__((noreturn));
@@ -250,6 +283,7 @@ int  futex_wake_key(void *key, int n);
 
 int  mm_map(struct mm *mm, uintptr_t va, size_t len);
 int  mm_map_prot(struct mm *mm, uintptr_t va, size_t len, int prot);
+int  mm_map_noexec(struct mm *mm, uintptr_t va, size_t len, int prot);
 int  mm_map_dev(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa);   /* map device memory (e.g. /dev/fb0) */
 int  mm_map_dev_prot(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa, int prot, int writable);
 int  mm_protect(struct mm *mm, uintptr_t va, size_t len, int prot);
@@ -262,7 +296,8 @@ int  uok(uintptr_t va, size_t len);
 int  uwok(uintptr_t va, size_t len);
 int  ustrcpy(char *dst, uintptr_t usrc, size_t max);
 
-enum { DEV_NONE, DEV_NULL, DEV_ZERO, DEV_TTY, DEV_FB, DEV_INPUT, DEV_RANDOM };
+enum { DEV_NONE, DEV_NULL, DEV_ZERO, DEV_TTY, DEV_FB, DEV_INPUT, DEV_RANDOM, DEV_KMSG };
+struct tmp_mount;
 struct node {
     char *path; uint32_t mode; int dev;
     int minor;       /* DEV_TTY: which terminal (serial, screen N, or a TTY_*_MINOR alias) */
@@ -274,7 +309,38 @@ struct node {
     int base;        /* 1 = unchanged since the disk was mounted (never written to the log) */
     int readonly;    /* mounted read-only (FAT volumes): writes, creates and removals fail with EROFS */
     int unflushed;   /* contents changed since they were last written to the persistence log */
+    struct tmp_mount *mount;
+    int covered;
 };
+
+#define VFS_MS_RDONLY     1UL
+#define VFS_MS_NOSUID     2UL
+#define VFS_MS_NODEV      4UL
+#define VFS_MS_NOEXEC     8UL
+#define VFS_MS_REMOUNT    32UL
+#define VFS_MS_NOATIME    1024UL
+#define VFS_MS_NODIRATIME 2048UL
+#define VFS_MS_SILENT     32768UL
+#define VFS_MS_RELATIME   (1UL << 21)
+#define VFS_MS_STRICTATIME (1UL << 24)
+
+int vfs_mount_pseudo(const char *target, const char *type, const char *source,
+                     unsigned long flags, char *data);
+int vfs_unmount_pseudo(const char *target, int flags);
+int vfs_is_mountpoint(const struct node *n);
+int vfs_same_mount(const struct node *n, const char *path);
+int vfs_noexec(const struct node *n);
+struct vfs_statfs {
+    uint64_t type, block_size, blocks, blocks_free, blocks_available;
+    uint64_t files, files_free;
+    int32_t fsid[2];
+    uint64_t name_max, fragment_size, flags, spare[4];
+};
+void vfs_statfs(const struct node *n, struct vfs_statfs *info);
+char *vfs_mount_report(int detailed);
+int vfs_truncate(struct node *n, size_t size);
+int vfs_copy_contents(struct node *dst, struct node *src);
+int vfs_mknod(const char *path, uint32_t mode, uint32_t device);
 struct fs_driver {
     const char *name;
     /* Mount within [base_lba, limit_lba); return -ENOENT for an unrecognized

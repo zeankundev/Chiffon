@@ -9,23 +9,26 @@ static uint8_t kstacks[NPROC][KSTACK_SIZE] __attribute__((aligned(16)));
 #define PGDN(x) ((x) & ~(PAGE_SIZE - 1))
 #define PGUP(x) (((x) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 
-static struct vma *vma_left(struct mm *mm, uintptr_t s, int dev) {
+static struct vma *vma_left(struct mm *mm, uintptr_t s, int dev, int noexec) {
     for (int i = 0; i < mm->nvma; i++)
-        if (mm->vma[i].end == s && mm->vma[i].dev == dev) return &mm->vma[i];
+        if (mm->vma[i].end == s && mm->vma[i].dev == dev && mm->vma[i].noexec == noexec)
+            return &mm->vma[i];
     return 0;
 }
-static int vma_kind(struct mm *mm, uintptr_t a) {
-    for (int i = 0; i < mm->nvma; i++) if (a >= mm->vma[i].start && a < mm->vma[i].end) return mm->vma[i].dev;
+static const struct vma *vma_at(struct mm *mm, uintptr_t a) {
+    for (int i = 0; i < mm->nvma; i++)
+        if (a >= mm->vma[i].start && a < mm->vma[i].end) return &mm->vma[i];
     return 0;
 }
-static int map_pages(struct mm *mm, uintptr_t va, size_t len, uintptr_t phys, int dev, int prot) {
+static int map_pages(struct mm *mm, uintptr_t va, size_t len, uintptr_t phys, int dev, int prot,
+                     int noexec) {
     if (!len || va < PAGE_SIZE || va >= USER_TOP || len > USER_TOP - va ||
         (prot & ~(VM_READ | VM_WRITE | VM_EXEC))) return -EINVAL;
-    if ((prot & VM_EXEC) && ((prot & VM_WRITE) || dev)) return -EACCES;
+    if ((prot & VM_EXEC) && ((prot & VM_WRITE) || dev || noexec)) return -EACCES;
     uintptr_t s = PGDN(va), e = PGUP(va + len);
     uintptr_t stack_base = USER_STACK_TOP - STACK_SIZE;
     if (s < stack_base && e > stack_base - PAGE_SIZE) return -EINVAL;
-    struct vma *left = vma_left(mm, s, dev);
+    struct vma *left = vma_left(mm, s, dev, noexec);
     if (!left && mm->nvma >= NVMA) return -ENOMEM;
     if (!dev && (e - s) / PAGE_SIZE > pmm_free_count()) return -ENOMEM;
     for (uintptr_t a = s; a < e; a += PAGE_SIZE)
@@ -45,11 +48,14 @@ static int map_pages(struct mm *mm, uintptr_t va, size_t len, uintptr_t phys, in
         return -ENOMEM;
     }
     if (left) left->end = e;
-    else mm->vma[mm->nvma++] = (struct vma){s, e, dev};
+    else mm->vma[mm->nvma++] = (struct vma){s, e, dev, noexec};
     return 0;
 }
 int mm_map_prot(struct mm *mm, uintptr_t va, size_t len, int prot) {
-    return map_pages(mm, va, len, 0, 0, prot);
+    return map_pages(mm, va, len, 0, VMA_RAM, prot, 0);
+}
+int mm_map_noexec(struct mm *mm, uintptr_t va, size_t len, int prot) {
+    return map_pages(mm, va, len, 0, VMA_RAM, prot, 1);
 }
 int mm_map(struct mm *mm, uintptr_t va, size_t len) {
     return mm_map_prot(mm, va, len, VM_READ | VM_WRITE);
@@ -59,7 +65,7 @@ int mm_map_dev_prot(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa, int p
     if (!pa || ((pa | va) & (PAGE_SIZE - 1)) || len > USER_TOP || PGUP(len) > UINTPTR_MAX - pa)
         return -EINVAL;
     if (!writable && (prot & VM_WRITE)) return -EACCES;
-    return map_pages(mm, va, len, pa, writable ? VMA_DEVICE_RW : VMA_DEVICE_RO, prot);
+    return map_pages(mm, va, len, pa, writable ? VMA_DEVICE_RW : VMA_DEVICE_RO, prot, 1);
 }
 int mm_map_dev(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa) {
     return mm_map_dev_prot(mm, va, len, pa, VM_READ | VM_WRITE, 1);
@@ -71,9 +77,10 @@ int mm_protect(struct mm *mm, uintptr_t va, size_t len, int prot) {
     uintptr_t end = PGUP(va + len);
     for (uintptr_t a = va; a < end; a += PAGE_SIZE) {
         if (!arch_translate(mm->root, a)) return -ENOMEM;
-        int kind = vma_kind(mm, a);
-        if ((prot & VM_EXEC) && kind != VMA_RAM) return -EACCES;
-        if ((prot & VM_WRITE) && kind == VMA_DEVICE_RO) return -EACCES;
+        const struct vma *v = vma_at(mm, a);
+        if (!v) return -ENOMEM;
+        if ((prot & VM_EXEC) && v->noexec) return -EACCES;
+        if ((prot & VM_WRITE) && v->dev == VMA_DEVICE_RO) return -EACCES;
     }
     for (uintptr_t a = va; a < end; a += PAGE_SIZE) {
         if ((prot & VM_EXEC) && !(arch_page_prot(mm->root, a) & VM_EXEC))
@@ -104,7 +111,10 @@ int mm_unmap(struct mm *mm, uintptr_t va, size_t len) {
         if (v->start >= s && v->end <= e) { mm->vma[i--] = mm->vma[--mm->nvma]; }
         else if (v->start >= s) v->start = e;
         else if (v->end <= e) v->end = s;
-        else { mm->vma[mm->nvma++] = (struct vma){e, v->end, v->dev}; v->end = s; }
+        else {
+            mm->vma[mm->nvma++] = (struct vma){e, v->end, v->dev, v->noexec};
+            v->end = s;
+        }
     }
     return 0;
 }
@@ -284,17 +294,28 @@ void timer_tick(int from_user) {
     if (from_user && cur && cur->state == P_RUNNING) yield();
 }
 
+static int default_ignored(int sig) {
+    switch (sig) {
+    case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 28: return 1;
+    default: return 0;
+    }
+}
+
 void proc_signal(struct proc *p, int sig) {
     if (sig <= 0 || sig > 64) return;
     if (!p->is_thread && p->pid == init_pid && (sig == 10 || sig == 12 || sig == 15)) {
         kprintf("[chiffon] powering off\n");
         kernel_poweroff();
     }
-    if (sig != 9 && p->sigh[sig]) return;
-    switch (sig) {
-    case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 28: return;
+    uintptr_t handler = p->sigactions[sig].handler;
+    if (handler == 1 || (!handler && default_ignored(sig))) return;
+    uint64_t bit = SIG_BIT(sig);
+    if (handler || (p->sigmask & bit)) {
+        p->sigpending |= bit;
+        if (p->sigmask & bit) return;
+    } else {
+        p->killed = sig;
     }
-    p->killed = sig;
     if (p->state == P_SLEEPING) { p->state = P_RUNNABLE; sched_kick(); }
 }
 /* kill(pid): every thread of the process group leader pid (pid > 0), or a process group. */
@@ -318,12 +339,13 @@ int proc_kill(int pid, int sig) {
     }
     return allowed ? 0 : found ? -EPERM : -ESRCH;
 }
-/* tgkill(tgid, tid, sig): one thread. */
+/* A zero group selects the tkill form. */
 int proc_kill_tid(int tgid, int tid, int sig) {
-    if (sig < 0 || sig > 64 || tgid <= 0 || tid <= 0) return -EINVAL;
+    if (sig < 0 || sig > 64 || tgid < 0 || tid <= 0) return -EINVAL;
     for (int i = 0; i < NPROC; i++) {
         struct proc *p = &ptable[i];
-        if (p->state != P_UNUSED && p->state != P_EMBRYO && p->state != P_ZOMBIE && p->pid == tid && p->tgid == tgid) {
+        if (p->state != P_UNUSED && p->state != P_EMBRYO && p->state != P_ZOMBIE &&
+            p->pid == tid && (!tgid || p->tgid == tgid)) {
             if (!proc_may_control(p)) return -EPERM;
             proc_signal(p, sig);
             return 0;
@@ -331,18 +353,107 @@ int proc_kill_tid(int tgid, int tid, int sig) {
     }
     return -ESRCH;
 }
-void check_killed(void) { if (cur->killed) proc_exit(cur->killed); }
+struct signal_frame {
+    struct signal_frame *previous;
+    struct trapframe saved;
+    struct arch_uctx uctx;
+    uint64_t mask;
+};
 
-int proc_fork(struct trapframe *tf) {
-    struct proc *c = proc_alloc();
-    if (!c) return -EAGAIN;
-    c->ft = fdtab_new();
-    if (!c->ft) { c->state = P_UNUSED; return -ENOMEM; }
-    struct mm *pm = cur->mm, *cm = kmalloc(sizeof *cm);
-    if (!cm) { fdtab_put(c->ft); c->ft = 0; c->state = P_UNUSED; return -ENOMEM; }
-    memset(cm, 0, sizeof *cm); cm->refs = 1; c->mm = cm;
+static void signal_frames_clear(struct proc *p) {
+    while (p->sigframe) {
+        struct signal_frame *frame = p->sigframe;
+        p->sigframe = frame->previous;
+        kfree(frame);
+    }
+    p->sigdepth = 0;
+}
+
+static int signal_frames_copy(struct proc *dst, const struct proc *src) {
+    struct signal_frame **next = &dst->sigframe;
+    for (const struct signal_frame *old = src->sigframe; old; old = old->previous) {
+        struct signal_frame *frame = kmalloc(sizeof *frame);
+        if (!frame) { signal_frames_clear(dst); return -ENOMEM; }
+        *frame = *old;
+        frame->previous = 0;
+        *next = frame;
+        next = &frame->previous;
+    }
+    dst->sigdepth = src->sigdepth;
+    return 0;
+}
+
+int proc_signal_pending(void) {
+    return cur->killed || (cur->sigpending & ~cur->sigmask);
+}
+
+/* The restorer enters rt_sigreturn. Keep the return context in the kernel so
+ * restoring it cannot import a forged trapframe or privileged FP state. */
+void proc_user_return(struct trapframe *tf) {
+    struct proc *p = cur;
+    if (p->killed) proc_exit(p->killed);
+    uint64_t pending = p->sigpending & ~p->sigmask;
+    while (pending) {
+        int sig = __builtin_ctzll(pending) + 1;
+        uint64_t bit = SIG_BIT(sig);
+        p->sigpending &= ~bit;
+        pending &= ~bit;
+        struct signal_action action = p->sigactions[sig];
+        if (action.handler == 1 || (!action.handler && default_ignored(sig))) continue;
+        if (!action.handler) proc_exit(sig);
+        if (p->sigdepth == 8 || action.handler >= USER_TOP || action.restorer >= USER_TOP ||
+            !(arch_page_prot(p->mm->root, action.handler) & VM_EXEC) ||
+            !(arch_page_prot(p->mm->root, action.restorer) & VM_EXEC)) proc_exit(11);
+        struct signal_frame *frame = kmalloc(sizeof *frame);
+        if (!frame) proc_exit(11);
+        frame->previous = p->sigframe;
+        frame->saved = *tf;
+        frame->uctx = p->uctx;
+        arch_uctx_save(&frame->uctx);
+        frame->mask = p->sigmask;
+        p->sigframe = frame;
+        p->sigdepth++;
+        p->sigmask |= action.mask;
+        if (!(action.flags & SA_NODEFER)) p->sigmask |= bit;
+        if (action.flags & SA_RESETHAND) p->sigactions[sig] = (struct signal_action){0};
+#if ARCH_X86_64
+        /* Leave the interrupted x86_64 red zone intact and meet the C ABI's
+         * stack alignment at the handler's entry. */
+        if (tf->rsp < 144) proc_exit(11);
+        uintptr_t sp = ((tf->rsp - 128) & ~(uintptr_t)15) - sizeof(uintptr_t);
+        if (mm_copyout(p->mm, sp, &action.restorer, sizeof action.restorer)) proc_exit(11);
+        tf->rsp = sp;
+        tf->rdi = sig;
+        tf->rflags &= ~((1UL << 8) | (1UL << 10)); /* TF and DF */
+#else
+        tf->sp &= ~(uintptr_t)15;
+        tf->x[0] = sig;
+        tf->x[30] = action.restorer;
+#endif
+        TF_PC(tf) = action.handler;
+        return;
+    }
+}
+
+int proc_sigreturn(struct trapframe *tf) {
+    struct signal_frame *frame = cur->sigframe;
+    if (!frame) return -EINVAL;
+    *tf = frame->saved;
+    cur->uctx = frame->uctx;
+    arch_uctx_restore(&cur->uctx);
+    cur->sigmask = frame->mask;
+    cur->sigframe = frame->previous;
+    cur->sigdepth--;
+    kfree(frame);
+    return 0;
+}
+
+static struct mm *fork_mm(struct mm *pm) {
+    struct mm *cm = kmalloc(sizeof *cm);
+    if (!cm) return 0;
+    memset(cm, 0, sizeof *cm); cm->refs = 1;
     cm->root = arch_aspace_new();
-    if (!cm->root) { kfree(cm); c->mm = 0; fdtab_put(c->ft); c->ft = 0; c->state = P_UNUSED; return -ENOMEM; }
+    if (!cm->root) { kfree(cm); return 0; }
     cm->brk_start = pm->brk_start; cm->brk_end = pm->brk_end; cm->mmap_next = pm->mmap_next;
     for (int i = 0; i < pm->nvma; i++) {
         if (pm->vma[i].dev) continue;
@@ -358,10 +469,37 @@ int proc_fork(struct trapframe *tf) {
             if (arch_map(cm->root, a, dst, prot)) { pmm_free(dst); goto fork_fail; }
         }
     }
+    return cm;
+fork_fail:
+    mm_put(cm);
+    return 0;
+}
+
+static int fork_child(struct trapframe *tf, uintptr_t stack, int vfork) {
+    struct proc *c = proc_alloc();
+    if (!c) return -EAGAIN;
+    c->ft = fdtab_new();
+    if (!c->ft) { c->state = P_UNUSED; return -ENOMEM; }
+    if (!stack && signal_frames_copy(c, cur)) {
+        fdtab_put(c->ft); c->ft = 0; c->state = P_UNUSED;
+        return -ENOMEM;
+    }
+    if (vfork) {
+        c->mm = cur->mm;
+        c->mm->refs++;
+    } else {
+        c->mm = fork_mm(cur->mm);
+        if (!c->mm) {
+            signal_frames_clear(c);
+            fdtab_put(c->ft); c->ft = 0; c->state = P_UNUSED;
+            return -ENOMEM;
+        }
+    }
     for (int i = 0; i < NOFILE; i++) if (cur->ft->f[i]) c->ft->f[i] = file_dup(cur->ft->f[i]);
     c->cloexec = cur->cloexec;
     strlcpy(c->cwd, cur->cwd, sizeof c->cwd);
-    memcpy(c->sigh, cur->sigh, sizeof c->sigh);
+    memcpy(c->sigactions, cur->sigactions, sizeof c->sigactions);
+    c->sigmask = cur->sigmask;
     memcpy(c->name, cur->name, sizeof c->name);
     c->umask = cur->umask; c->pgid = cur->pgid; c->ppid = cur->pid;
     c->ctty = cur->ctty;
@@ -370,14 +508,34 @@ int proc_fork(struct trapframe *tf) {
     c->uctx = cur->uctx;
     c->tf = arch_kstack_setup((uintptr_t)c->kstack + KSTACK_SIZE, &c->ksp, tf);
     TF_RET(c->tf) = 0;
+    if (stack) TF_SP(c->tf) = stack;
+    c->vfork_waiting = vfork;
+    int pid = c->pid;
     c->state = P_RUNNABLE;
     sched_kick();
-    return c->pid;
-fork_fail:
-    mm_put(cm); c->mm = 0;
-    fdtab_put(c->ft); c->ft = 0;
-    c->state = P_UNUSED;
-    return -ENOMEM;
+    while (vfork && c->pid == pid && c->vfork_waiting && !cur->killed)
+        sleep_on(&c->vfork_waiting);
+    return pid;
+}
+
+int proc_fork(struct trapframe *tf) {
+    return fork_child(tf, 0, 0);
+}
+
+int proc_vfork(struct trapframe *tf, uintptr_t stack) {
+    /* A child that shares this address space must not inherit driver mappings. */
+    if (cur->is_driver_loader || cur->driver_bootstrap || cur->is_fb_server || cur->ncaps)
+        return -EPERM;
+    for (int i = 0; i < cur->mm->nvma; i++)
+        if (cur->mm->vma[i].dev) return -EPERM;
+    if (stack && (stack >= USER_TOP || !uwok(stack - 1, 1))) return -EFAULT;
+    return fork_child(tf, stack, 1);
+}
+
+static void vfork_done(struct proc *p) {
+    if (!p->vfork_waiting) return;
+    p->vfork_waiting = 0;
+    wakeup(&p->vfork_waiting);
 }
 
 /* Terminate the calling thread.  The group leader's exit reparents its children; a thread just goes
@@ -395,6 +553,7 @@ void proc_exit(int wstatus) {
     }
     ipc_proc_exit(p);
     dev_driver_cleanup(p);
+    signal_frames_clear(p);
     arch_aspace_switch(arch_kernel_root());
     fdtab_put(p->ft); p->ft = 0;
     mm_put(p->mm); p->mm = 0;
@@ -407,7 +566,13 @@ void proc_exit(int wstatus) {
     p->exit_status = wstatus;
     if (was_init || p->is_thread) p->ppid = 0;
     p->state = P_ZOMBIE;
-    for (int i = 0; i < NPROC; i++) if (ptable[i].pid == p->ppid && ptable[i].state != P_UNUSED) wakeup(&ptable[i]);
+    vfork_done(p);
+    for (int i = 0; i < NPROC; i++)
+        if (ptable[i].pid == p->ppid && ptable[i].state != P_UNUSED) {
+            proc_signal(&ptable[i], 17); /* SIGCHLD */
+            wakeup(&ptable[i]);
+            break;
+        }
     sched();
     panic("zombie scheduled");
 }
@@ -439,7 +604,7 @@ int proc_wait(int pid, uintptr_t ustatus, int options) {
         }
         if (!have) return -ECHILD;
         if (options & 1) return 0;
-        if (cur->killed) return -EINTR;
+        if (proc_signal_pending()) return -EINTR;
         sleep_on(cur);
     }
 }
@@ -453,6 +618,7 @@ int proc_thread(struct trapframe *tf, unsigned long flags, uintptr_t stack, uint
     if (pid < 0) return pid;
     struct proc *c = 0;
     for (int i = 0; i < NPROC; i++) if (ptable[i].pid == pid) c = &ptable[i];
+    if (stack) signal_frames_clear(c);
     mm_put(c->mm);
     c->mm = cur->mm; cur->mm->refs++;
     if (flags & 0x400) {                        /* CLONE_FILES: share the open-file table */
@@ -559,7 +725,7 @@ static int load_interp(struct mm *nm, const char *path, uintptr_t *entry) {
     if (r) return r;
     struct node *n = node_find(abs);
     if (!n) return -ENOENT;
-    if ((n->mode & S_IFMT) != S_IFREG) return -EACCES;
+    if ((n->mode & S_IFMT) != S_IFREG || vfs_noexec(n)) return -EACCES;
     if ((r = node_load(n))) return r;
     const uint8_t *img = n->data; size_t sz = n->size;
     const struct ehdr *eh = (const void *)img;
@@ -639,7 +805,7 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
         if (r) return r;
         struct node *n = node_find(abs);
         if (!n) return -ENOENT;
-        if ((n->mode & S_IFMT) != S_IFREG) return -EACCES;
+        if ((n->mode & S_IFMT) != S_IFREG || vfs_noexec(n)) return -EACCES;
         if ((r = node_load(n))) return r;
         img = n->data;
         sz = n->size;
@@ -728,12 +894,15 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     for (int i = 0; i < NOFILE; i++)
         if (p->ft->f[i] && (p->cloexec >> i & 1)) { file_close(p->ft->f[i]); p->ft->f[i] = 0; }
     p->cloexec = 0;
-    for (int i = 1; i < 65; i++) if (p->sigh[i] != 1) p->sigh[i] = 0;
+    for (int i = 1; i < 65; i++)
+        if (p->sigactions[i].handler != 1) p->sigactions[i] = (struct signal_action){0};
+    signal_frames_clear(p);
     arch_tf_user(tf, entry, sp);
     arch_uctx_init(&p->uctx);
     if (p == cur) arch_uctx_restore(&p->uctx);
     const char *base = strrchr(abs, '/');
     strlcpy(p->name, base ? base + 1 : abs, sizeof p->name);
+    vfork_done(p);
     return 0;
 fail:
     mm_free(&nm);
