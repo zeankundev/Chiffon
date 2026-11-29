@@ -34,6 +34,7 @@
 #define SYS_futex 202
 #define SYS_sched_getaffinity 204
 #define SYS_getcpu 309
+#define SYS_statx 332
 #define SYS_fork 57
 #define SYS_vfork 58
 #define SYS_execve 59

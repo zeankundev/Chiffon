@@ -53,6 +53,7 @@ void procfs_refresh(void) {
     ksnprintf(buf, sizeof buf, "MemTotal:       %8lu kB\nMemFree:        %8lu kB\nMemAvailable:   %8lu kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n", tot, fr, fr);
     put("/proc/meminfo", buf);
     put("/proc/version", "Chiffon " VERSION " (" ARCH_NAME ")\n");
+	put("/proc/codename", VERNAME "\n");
     /* CPU IDs need not be contiguous after a partial secondary startup. */
     {
         static char cpuinfo[MAX_CPUS * 512];

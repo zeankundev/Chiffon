@@ -10,6 +10,7 @@ static void group_quiesce(void);
 #define AT_REMOVEDIR 0x200
 #define AT_EMPTY_PATH 0x1000
 #define AT_SYMLINK_FOLLOW 0x400
+#define STATX_SIZE 256
 
 static uint64_t realtime_us = 1700000000ULL * 1000000;  /* fallback without a usable RTC */
 static uint64_t realtime_ticks;
@@ -1127,6 +1128,71 @@ static long sys_setgroups(int size, uintptr_t list) {
     return 0;
 }
 
+static void put_statx(uintptr_t u, uint32_t mode, uint64_t size, uint64_t ino, uint32_t mtime) {
+    uint8_t* b = (uint8_t*)u;
+    memset(b, 0, STATX_SIZE);
+
+    /* stx_mask: STATX_BASIC_STATS (type, mode, nlink, uid, gid, rdev, size, blocks, atime, mtime, ctime) */
+    *(uint32_t*)(b + 0) = 0x000007ffU;
+    *(uint32_t*)(b + 4) = 4096;        /* stx_blksize */
+    *(uint64_t*)(b + 8) = 0;           /* stx_attributes */
+    *(uint32_t*)(b + 16) = 1;           /* stx_nlink */
+    *(uint32_t*)(b + 20) = 0;           /* stx_uid */
+    *(uint32_t*)(b + 24) = 0;           /* stx_gid */
+    *(uint16_t*)(b + 28) = (uint16_t)mode; /* stx_mode */
+    *(uint64_t*)(b + 32) = ino;         /* stx_ino */
+    *(uint64_t*)(b + 40) = size;        /* stx_size */
+    *(uint64_t*)(b + 48) = (size + 511) / 512; /* stx_blocks */
+    *(uint64_t*)(b + 56) = 0x000007ffU; /* stx_attributes_mask */
+
+    /* Timestamps (struct statx_timestamp: 8-byte seconds, 4-byte nsec, 4-byte reserved) */
+    /* stx_atime (offset 64) */
+    *(uint64_t*)(b + 64) = mtime;
+    /* stx_btime (offset 80) */
+    *(uint64_t*)(b + 80) = mtime;
+    /* stx_ctime (offset 96) */
+    *(uint64_t*)(b + 96) = mtime;
+    /* stx_mtime (offset 112) */
+    *(uint64_t*)(b + 112) = mtime;
+}
+
+static long statx_file(struct file* f, uintptr_t ub) {
+    if (!uwok(ub, STATX_SIZE)) return -EFAULT;
+    if (f->type == F_SOCKET) {
+        put_statx(ub, S_IFSOCK | 0666, 0, 1, clock_realtime_seconds());
+        return 0;
+    }
+    if (f->type != F_NODE) {
+        put_statx(ub, S_IFIFO | 0600, 0, 1, clock_realtime_seconds());
+        return 0;
+    }
+    put_statx(ub, f->node->mode, f->node->size, f->node->ino, f->node->mtime);
+    return 0;
+}
+
+static long statx_path(long dirfd, uintptr_t up, int flags, uintptr_t ub) {
+    char p[PATH_MAX], abs[PATH_MAX];
+    int r = upathat(dirfd, up, p);
+    if (r) return r;
+
+    /* Handle AT_EMPTY_PATH case */
+    if (!p[0] && (flags & AT_EMPTY_PATH)) {
+        struct file* f = getfd(dirfd);
+        return f ? statx_file(f, ub) : -EBADF;
+    }
+
+    int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+    r = vfs_resolve(p, follow, abs);
+    if (r) return r;
+
+    struct node* n = node_find(abs);
+    if (!n) return -ENOENT;
+    if (!uwok(ub, STATX_SIZE)) return -EFAULT;
+
+    put_statx(ub, n->mode, n->size, n->ino, n->mtime);
+    return 0;
+}
+
 /* ---- dispatcher ---- */
 #ifdef SYSCALL_TRACE
 #define TRACE(...) kprintf(__VA_ARGS__)
@@ -1203,6 +1269,7 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_utimensat: return sys_utimensat(a0, a1, a2, a3);
     case SYS_getgroups: return sys_getgroups(a0, a1);
     case SYS_setgroups: return sys_setgroups(a0, a1);
+	case SYS_statx: return statx_path(a0, a1, a2, a3);
 
     case SYS_clone: return sys_clone(tf, a0, a1, a2, CLONE_TLS_ARG(a3, a4), CLONE_CTID_ARG(a3, a4));
     case SYS_futex: return sys_futex(a0, a1, a2, a3);

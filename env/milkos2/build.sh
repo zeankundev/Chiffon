@@ -5,7 +5,31 @@ ARCH=${2:-${ARCH:-x86_64}}
 REPO=${4:-$(dirname "$0")/../..}
 MUSL=${MUSL:-/usr/local/musl}
 OPENRC_STAGE=${OPENRC_STAGE:?set OPENRC_STAGE=\$HOME/openrc-stage}
+
+# ---- Alpine package settings ---------------------------------------------
+ALPINE_BRANCH=${ALPINE_BRANCH:-v3.21}
+ALPINE_MIRROR=${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
+# OpenRC comes from OPENRC_STAGE, so it is never installed from Alpine.
+CHIFFON_PACKAGES=${CHIFFON_PACKAGES:-"fastfetch python3 bash curl nano htop"}
+WORK=${WORK:-$(mktemp -d)}
+CHIFFON_CODENAME=${CHIFFON_CODENAME:-}   # optional build-time fallback
+
 . "$REPO/tools/rootfs-https.sh"
+
+fetch() { curl -fsSL "$1" -o "$2" 2>/dev/null || wget -qO "$2" "$1"; }
+
+# Read the version of one package from an APKINDEX.tar.gz
+pkg_version() {
+    tar -xzOf "$1" APKINDEX 2>/dev/null | awk -v p="$2" '
+        BEGIN { RS=""; FS="\n" }
+        { n=""; v="";
+          for (i=1; i<=NF; i++) {
+              if ($i ~ /^P:/) n=substr($i,3)
+              if ($i ~ /^V:/) v=substr($i,3)
+          }
+          if (n == p) { print v; exit }
+        }'
+}
 
 # ---- BusyBox -------------------------------------------------------------
 BB=${BUSYBOX:-$(command -v busybox || true)}
@@ -24,6 +48,60 @@ fi
 mkdir -p "$ROOT/bin" "$ROOT/sbin" "$ROOT/usr/bin" "$ROOT/usr/sbin" "$ROOT/etc" \
          "$ROOT/tmp" "$ROOT/dev" "$ROOT/proc" "$ROOT/sys" "$ROOT/root" \
          "$ROOT/run" "$ROOT/var/log" "$ROOT/var/lib/rc" "$ROOT/lib"
+
+# ---- OpenRC (static, musl), staged with DESTDIR --------------------------
+cp -a "$OPENRC_STAGE/." "$ROOT/"
+for f in sbin/openrc sbin/openrc-run lib/rc/sh/openrc-run.sh; do
+    [ -e "$ROOT/$f" ] || { echo "build.sh: OpenRC stage is missing /$f" >&2; exit 1; }
+done
+mkdir -p "$ROOT/lib/rc/cache" "$ROOT/run/openrc" "$ROOT/run/lock"
+install_https "$ROOT"
+
+# ---- Alpine packages -----------------------------------------------------
+# Alpine's packages are musl-linked, so they match the loader copied below.
+# apk-tools-static is a static binary, so it runs on any Linux build host.
+# Packages are installed with --no-scripts, and the Chiffon /etc files and
+# BusyBox are written after this step, so Alpine's baselayout and busybox
+# packages cannot overwrite them.
+apk_install() {
+    mkdir -p "$WORK/apk" "$WORK/keys"
+    idx="$WORK/apk/APKINDEX.main.tar.gz"
+    fetch "$ALPINE_MIRROR/$ALPINE_BRANCH/main/$ARCH/APKINDEX.tar.gz" "$idx" \
+        || { echo "build.sh: cannot fetch Alpine index" >&2; exit 1; }
+
+    v=$(pkg_version "$idx" apk-tools-static)
+    [ -n "$v" ] || { echo "build.sh: apk-tools-static not in index" >&2; exit 1; }
+    fetch "$ALPINE_MIRROR/$ALPINE_BRANCH/main/$ARCH/apk-tools-static-$v.apk" "$WORK/apk/apk-tools-static.apk"
+    tar -xzf "$WORK/apk/apk-tools-static.apk" -C "$WORK/apk" 2>/dev/null || true
+    APK="$WORK/apk/sbin/apk.static"
+    [ -x "$APK" ] || { echo "build.sh: apk.static not extracted" >&2; exit 1; }
+
+    # Alpine signing keys, from the alpine-keys package
+    kv=$(pkg_version "$idx" alpine-keys)
+    fetch "$ALPINE_MIRROR/$ALPINE_BRANCH/main/$ARCH/alpine-keys-$kv.apk" "$WORK/apk/alpine-keys.apk"
+    tar -xzf "$WORK/apk/alpine-keys.apk" -C "$WORK/keys" 2>/dev/null || true
+    keysdir=$(find "$WORK/keys" -type d -path '*etc/apk/keys' | head -n 1)
+    [ -n "$keysdir" ] || { echo "build.sh: alpine keys not found" >&2; exit 1; }
+
+    "$APK" --root "$ROOT" --arch "$ARCH" --initdb --no-scripts \
+        --keys-dir "$keysdir" \
+        --repositories-file /dev/null \
+        -X "$ALPINE_MIRROR/$ALPINE_BRANCH/main" \
+        -X "$ALPINE_MIRROR/$ALPINE_BRANCH/community" \
+        add $CHIFFON_PACKAGES \
+        || { echo "build.sh: apk add failed" >&2; exit 1; }
+
+    # Keep the repo list and keys inside the image so `apk update` works later
+    mkdir -p "$ROOT/etc/apk/keys"
+    cp "$keysdir"/* "$ROOT/etc/apk/keys/"
+    cat > "$ROOT/etc/apk/repositories" <<EOF
+$ALPINE_MIRROR/$ALPINE_BRANCH/main
+$ALPINE_MIRROR/$ALPINE_BRANCH/community
+EOF
+}
+apk_install
+
+# ---- BusyBox (static, replaces the one Alpine installed) -----------------
 cp "$BB" "$ROOT/bin/busybox"; chmod 755 "$ROOT/bin/busybox" 2>/dev/null || true
 
 APPLETS=$("$BB" --list 2>/dev/null || true)
@@ -59,14 +137,6 @@ esac
 cp "$MUSL/lib/libc.so" "$ROOT/lib/$LD"
 ln -sf "$LD" "$ROOT/lib/libc.so"
 
-# ---- OpenRC (static, musl), staged with DESTDIR --------------------------
-cp -a "$OPENRC_STAGE/." "$ROOT/"
-for f in sbin/openrc sbin/openrc-run lib/rc/sh/openrc-run.sh; do
-    [ -e "$ROOT/$f" ] || { echo "build.sh: OpenRC stage is missing /$f" >&2; exit 1; }
-done
-mkdir -p "$ROOT/lib/rc/cache" "$ROOT/run/openrc" "$ROOT/run/lock"
-install_https "$ROOT"
-
 # ---- /etc basics ---------------------------------------------------------
 cat > "$ROOT/etc/profile" <<'EOP'
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
@@ -95,6 +165,7 @@ EOF
 cat > "$ROOT/etc/shells" <<'EOF'
 /bin/sh
 /bin/ash
+/bin/bash
 EOF
 cat > "$ROOT/etc/hostname" <<'EOF'
 chiffon
@@ -130,6 +201,89 @@ ADDRESS=10.0.2.15
 NETMASK=255.255.255.0
 GATEWAY=10.0.2.2
 EOF
+
+# ---- os-release ----------------------------------------------------------
+# No ID_LIKE=alpine, so fastfetch does not select its Alpine logo.
+mkdir -p "$ROOT/etc/chiffon"
+cat > "$ROOT/etc/chiffon/os-release.tmpl" <<'EOF'
+NAME="Chiffon"
+ID=chiffon
+PRETTY_NAME="Chiffon @KVER@ (@CODENAME@)"
+VERSION="@KVER@ (@CODENAME@)"
+VERSION_ID="@KVER@"
+BUILD_ID="@CODENAME@"
+VARIANT="milkOS 2"
+VARIANT_ID=milkos2
+ANSI_COLOR="1;35"
+LOGO=chiffon
+HOME_URL="https://github.com/zeankundev/Chiffon"
+EOF
+
+printf '%s\n' "${CHIFFON_CODENAME:-unknown}" > "$ROOT/proc/codename"
+printf '%s\n' "${CHIFFON_VER:-unknown}" > "$ROOT/proc/version"
+sed -e "s/@KVER@/${CHIFFON_VER:-unknown}/g" -e "s/@CODENAME@/${CHIFFON_CODENAME:-unknown}/g" \
+    "$ROOT/etc/chiffon/os-release.tmpl" > "$ROOT/etc/os-release"
+chmod 644 "$ROOT/etc/os-release"
+
+# ---- fastfetch logo: ? by default, or a user-supplied ASCII file ---------
+mkdir -p "$ROOT/usr/share/chiffon"
+if [ -n "${CHIFFON_LOGO:-}" ]; then
+    [ -f "$CHIFFON_LOGO" ] || { echo "build.sh: CHIFFON_LOGO not found: $CHIFFON_LOGO" >&2; exit 1; }
+    cp "$CHIFFON_LOGO" "$ROOT/usr/share/chiffon/logo.txt"
+else
+    cat > "$ROOT/usr/share/chiffon/logo.txt" <<'EOF'
+    ???????
+   ?       ?
+  ?   ???   ?
+  ?  ?   ?  ?
+  ?     ?   ?
+  ?    ?    ?
+  ?    ?    ?
+   ?       ?
+    ???????
+EOF
+fi
+
+mkdir -p "$ROOT/etc/xdg/fastfetch" "$ROOT/root/.config/fastfetch"
+cat > "$ROOT/etc/xdg/fastfetch/config.jsonc" <<'EOF'
+{
+  "logo": {
+    "source": "/usr/share/chiffon/logo.txt",
+    "type": "file",
+    "color": { "1": "white", "2": "white" },
+    "padding": { "right": 4 }
+  },
+  "display": { "separator": " -> " },
+  "modules": [
+    "title",
+    "separator",
+    "os",
+    "host",
+    "kernel",
+    "uptime",
+    "packages",
+    "shell",
+    "display",
+    "de",
+    "wm",
+    "terminal",
+    "cpu",
+    "gpu",
+    "memory",
+    "disk",
+    "locale",
+    "break",
+    "colors"
+  ]
+}
+EOF
+cp "$ROOT/etc/xdg/fastfetch/config.jsonc" "$ROOT/root/.config/fastfetch/config.jsonc"
+
+# Build-time placeholder, replaced at first boot
+printf '%s\n' "${CHIFFON_CODENAME:-unknown}" > "$ROOT/etc/chiffon/codename"
+sed -e 's/@KVER@/unknown/g' -e "s/@CODENAME@/${CHIFFON_CODENAME:-unknown}/g" \
+    "$ROOT/etc/chiffon/os-release.tmpl" > "$ROOT/etc/os-release"
+chmod 644 "$ROOT/etc/os-release"
 
 # ---- OpenRC service scripts ---------------------------------------------
 install_svc() {
@@ -201,6 +355,24 @@ stop() {
 }
 EOS
 
+install_svc chiffon-release <<'EOS'
+#!/sbin/openrc-run
+description="Read kernel version and codename from Chiffon into /etc/os-release"
+depend() { need mountkernfs; provide chiffon-release; }
+start() {
+    ebegin "Recording Chiffon release info"
+    kver=$(uname -r 2>/dev/null || echo unknown)
+    codename=$(cat /proc/chiffon/codename 2>/dev/null \
+        || cat /etc/chiffon/codename 2>/dev/null \
+        || echo unknown)
+    printf '%s\n' "$codename" > /etc/chiffon/codename
+    sed -e "s/@KVER@/$kver/g" -e "s/@CODENAME@/$codename/g" \
+        /etc/chiffon/os-release.tmpl > /etc/os-release.new &&
+        mv /etc/os-release.new /etc/os-release
+    eend $?
+}
+EOS
+
 # ---- runlevels -----------------------------------------------------------
 enable() {
     mkdir -p "$ROOT/etc/runlevels/$1"
@@ -209,8 +381,11 @@ enable() {
 enable sysinit mountkernfs
 enable sysinit hostname
 enable sysinit bootmisc
+enable sysinit chiffon-release
 enable boot    localmount
 enable boot    networking
 mkdir -p "$ROOT/etc/runlevels/default"
 
-echo "build.sh: rootfs ready ($ARCH). Runlevels: sysinit, boot, default."
+rm -rf "$WORK"
+echo "build.sh: rootfs ready ($ARCH). Packages: $CHIFFON_PACKAGES"
+echo "build.sh: kernel version and codename are filled in at first boot (chiffon-release)."
