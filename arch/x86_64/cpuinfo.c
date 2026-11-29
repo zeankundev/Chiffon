@@ -1,6 +1,6 @@
 #include <string.h>
 #include "cpuinfo.h"
-#include "ksnprintf.h"   /* TODO: adjust to Chiffon's header */
+#include "kernel.h"   /* TODO: adjust to Chiffon's header */
 
 static inline void cpuid(uint32_t leaf, uint32_t sub,
     uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d)

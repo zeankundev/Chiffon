@@ -19,6 +19,16 @@ struct cpu_ident {
     uint32_t cores_per_pkg;           /* logical processors per package, 0 if unknown */
 };
 
+struct cpu_details {
+    char vendor[16];
+    char brand[64];
+    unsigned family, model, stepping, apic_id;
+    unsigned cores_per_pkg, threads_per_pkg;
+    unsigned mhz_x100;
+    unsigned cache_l1d_kb, cache_l1i_kb, cache_l2_kb, cache_l3_kb;
+    unsigned long long flags;
+};
+
 void cpu_ident_probe(int cpu);        /* call on the CPU being described, once it is running */
 const struct cpu_ident *cpu_ident_get(int cpu);   /* NULL if the CPU has not probed yet */
 struct cpu_ident *cpu_ident_slot(int cpu);        /* arch probes write here; not for readers */
