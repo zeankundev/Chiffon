@@ -33,6 +33,8 @@ struct ktermios { uint32_t iflag, oflag, cflag, lflag; uint8_t line; uint8_t cc[
 
 struct tty {
     struct ktermios tio;
+    int foreground, linux_kbdmode, muted;
+    struct { uint8_t mode, waitv; int16_t relsig, acqsig, frsig; } vt_mode;
     int minor, leader;                     /* leader: pid of the session leader (never signalled by ^C) */
     char inq[INQ];
     size_t ihead, itail;
@@ -64,6 +66,7 @@ static struct tty *terminal(int m) {
 static void tty_defaults(struct tty *t, int m) {
     memset(t, 0, sizeof *t);
     t->minor = m;
+    t->linux_kbdmode = 3; /* K_UNICODE */
     t->tio.iflag = ICRNL;
     t->tio.oflag = OPOST | ONLCR;
     t->tio.cflag = 0xBF;        /* B38400 | CS8 | CREAD | HUPCL */
@@ -82,7 +85,7 @@ int tty_resolve(int minor) {
     return terminal(minor) ? minor : -ENODEV;
 }
 
-void tty_set_session(int minor, int pid) { if (minor >= 0 && minor < NTTY) ttys[minor].leader = pid; }
+void tty_set_session(int minor, int pid) { if (minor >= 0 && minor < NTTY) ttys[minor].foreground = ttys[minor].leader = pid; }
 
 static void dev_putc(struct tty *t, int c) {
     if (t->minor >= NTTY) {
@@ -113,7 +116,8 @@ static void commit(struct tty *t) {
 static void signal_fg(struct tty *t, int sig) {
     for (int i = 0; i < NPROC; i++) {
         struct proc *p = &ptable[i];
-        if (p->state != P_UNUSED && p->state != P_ZOMBIE && p->ctty == t->minor + 1 && p->pid != t->leader)
+        if (p->state != P_UNUSED && p->state != P_ZOMBIE && p->ctty == t->minor + 1 &&
+            (t->foreground ? p->pgid == t->foreground && (p->pid != t->leader || t->minor >= NTTY) : p->pid != t->leader))
             proc_signal(p, sig);
     }
 }
@@ -142,7 +146,7 @@ static int kbd_direct(struct tty *t) {
 int tty_key_event(int minor, uint16_t code, int release) {
     if (minor < 0 || minor >= NTTY) return 0;
     struct tty *t = terminal(minor);
-    if (!kbd_direct(t)) return 0;
+    if (!kbd_direct(t)) return t->muted || t->linux_kbdmode == 0 || t->linux_kbdmode == 4;
     if (t->khead - t->ktail < KQ) {        /* reader too slow: drop, never block the IRQ path */
         t->kq[t->khead++ % KQ] = (struct chi_input_event){ CHI_EV_KEY, code, release ? 0 : 1 };
         wakeup(t);
@@ -277,7 +281,7 @@ long tty_ioctl(int minor, unsigned long cmd, uintptr_t arg) {
                                     : (int)(t->ihead - t->itail);
         return 0;
     case TIOCSCTTY:                                /* this tty becomes the caller's controlling terminal */
-        cur->ctty = minor + 1; t->leader = cur->pid; return 0;
+        cur->ctty = minor + 1; t->leader = cur->pid; t->foreground = cur->pgid; return 0;
     case TIOCNOTTY:
         if (cur->ctty == minor + 1) cur->ctty = 0;
         return 0;
@@ -299,7 +303,62 @@ long tty_ioctl(int minor, unsigned long cmd, uintptr_t arg) {
     case CHI_KDGETMODE:
         if (!uwok(arg, 4)) return -EFAULT;
         *(int *)arg = vt_graphics(); return 0;
-    default: return -ENOTTY;                       /* no job control (TIOCGPGRP/TIOCSPGRP) yet */
+    case 0x540f: /* TIOCGPGRP */
+        if (!uwok(arg, sizeof(int))) return -EFAULT;
+        *(int *)arg = t->foreground;
+        return 0;
+    case 0x5410: /* TIOCSPGRP */
+        if (!uok(arg, sizeof(int))) return -EFAULT;
+        if (cur->ctty != minor + 1) return -ENOTTY;
+        for (int i = 0; i < NPROC; i++) {
+            struct proc *p = &ptable[i];
+            if (p->state != P_UNUSED && p->ctty == cur->ctty && p->pgid == *(int *)arg) {
+                t->foreground = p->pgid;
+                return 0;
+            }
+        }
+        return -EPERM;
+    }
+    if (minor < 1 || minor >= NTTY) return -ENOTTY;
+    switch (cmd) {
+    case 0x4b44: /* KDGKBMODE */
+        if (!uwok(arg, sizeof(int))) return -EFAULT;
+        *(int *)arg = kbd_direct(t) ? 0 : t->linux_kbdmode;
+        return 0;
+    case 0x4b45: /* KDSKBMODE */
+        if (arg > 4) return -EINVAL;
+        t->linux_kbdmode = arg;
+        return 0;
+    case 0x4b51: /* KDSKBMUTE */
+        t->muted = !!arg;
+        return 0;
+    case 0x5601: /* VT_GETMODE */
+        if (!uwok(arg, sizeof t->vt_mode)) return -EFAULT;
+        memcpy((void *)arg, &t->vt_mode, sizeof t->vt_mode);
+        return 0;
+    case 0x5602: /* VT_SETMODE */
+        if (!uok(arg, sizeof t->vt_mode)) return -EFAULT;
+        memcpy(&t->vt_mode, (void *)arg, sizeof t->vt_mode);
+        return 0;
+    case 0x5603: { /* VT_GETSTATE */
+        uint16_t state[3] = { vt_active() + 1, 0, (1u << (VT_SCREENS + 1)) - 2 };
+        if (!uwok(arg, sizeof state)) return -EFAULT;
+        memcpy((void *)arg, state, sizeof state);
+        return 0;
+    }
+    case 0x5606: /* VT_ACTIVATE */
+        if (!arg || arg > VT_SCREENS) return -EINVAL;
+        vt_switch(arg - 1);
+        return 0;
+    case 0x5607: /* VT_WAITACTIVE */
+        if (!arg || arg > VT_SCREENS) return -EINVAL;
+        while ((unsigned)vt_active() + 1 != arg) {
+            if (proc_signal_pending()) return -EINTR;
+            sleep_on((void *)&ticks);
+        }
+        return 0;
+    case 0x5605: return arg <= 2 ? 0 : -EINVAL; /* VT_RELDISP */
+    default: return -ENOTTY;
     }
 }
 
