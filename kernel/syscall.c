@@ -349,8 +349,9 @@ static long sys_ioctl(long fd, unsigned long cmd, uintptr_t arg) {
         file_close(f);
         return r;
     }
+    if (f->type == F_NODE && f->node->dev == DEV_PTMX) return pty_master_ioctl(f, cmd, arg);
     if (f->type == F_NODE && f->node->dev == DEV_TTY) {
-        int m = tty_resolve(f->node->minor);
+        int m = f->pty_minor ? f->pty_minor : tty_resolve(f->node->minor);
         return m < 0 ? m : tty_ioctl(m, cmd, arg);
     }
     if (f->type == F_NODE && f->node->dev == DEV_FB) return fb_ioctl(cmd, arg);

@@ -306,7 +306,7 @@ int  uok(uintptr_t va, size_t len);
 int  uwok(uintptr_t va, size_t len);
 int  ustrcpy(char *dst, uintptr_t usrc, size_t max);
 
-enum { DEV_NONE, DEV_NULL, DEV_ZERO, DEV_TTY, DEV_FB, DEV_INPUT, DEV_RANDOM, DEV_KMSG };
+enum { DEV_NONE, DEV_NULL, DEV_ZERO, DEV_TTY, DEV_FB, DEV_INPUT, DEV_RANDOM, DEV_KMSG, DEV_PTMX };
 struct tmp_mount;
 struct node {
     char *path; uint32_t mode; int dev;
@@ -362,7 +362,7 @@ extern const struct fs_driver ext_driver;
 enum { F_NODE = 1, F_PIPE_R, F_PIPE_W, F_SOCKET };
 struct pipe;
 struct socket;
-struct file { int type, refs, flags; struct node *node; size_t off; struct pipe *pipe; struct socket *sock; };
+struct file { int type, refs, flags, pty_minor; struct node *node; size_t off; struct pipe *pipe; struct socket *sock; };
 
 void vfs_init(void);
 struct vfs_mount_snapshot;
@@ -432,6 +432,12 @@ int  persist_sync_all(void);
 void procfs_refresh(void);
 
 /* tty.c: one terminal per device minor (0 = serial /dev/ttyS0, 1..VT_SCREENS = /dev/tty1..N) */
+int pty_open(struct file *f);
+void pty_close(struct file *f);
+ssize_t pty_master_read(struct file *f, void *buf, size_t n);
+ssize_t pty_master_write(struct file *f, const void *buf, size_t n);
+int pty_master_ready(struct file *f);
+long pty_master_ioctl(struct file *f, unsigned long cmd, uintptr_t arg);
 #define TTY_SERIAL_MINOR 0
 #define TTY_ACTIVE_MINOR 253                 /* /dev/tty0: the screen currently shown */
 #define TTY_CTTY_MINOR   254                 /* /dev/tty: the caller's controlling terminal */

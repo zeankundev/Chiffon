@@ -326,6 +326,7 @@ int file_close(struct file *f) {
     int r = 0;
     if (f->type == F_NODE && f->node) {
         struct node *n = f->node;
+        pty_close(f);
         r = persist_flush(n);
         if (n->mount) n->mount->open_files--;
         if (--n->refs == 0 && n->unlinked) node_free(n);
@@ -376,6 +377,8 @@ int vfs_open(const char *path, int flags, int mode, struct file **out) {
     }
     memset(f, 0, sizeof *f);
     f->type = F_NODE; f->refs = 1; f->flags = flags; f->node = n;
+    r = pty_open(f);
+    if (r) { kfree(f); return r; }
     n->refs++;
     if (n->mount) n->mount->open_files++;
     *out = f;
@@ -402,8 +405,9 @@ ssize_t file_read(struct file *f, void *buf, size_t n) {
         return got;
     }
     case DEV_ZERO: memset(buf, 0, n); return n;
+    case DEV_PTMX: return pty_master_read(f, buf, n);
     case DEV_TTY: {
-        int m = tty_resolve(nd->minor);
+        int m = f->pty_minor ? f->pty_minor : tty_resolve(nd->minor);
         return m < 0 ? m : tty_read(m, buf, n, f->flags & O_NONBLOCK);
     }
     case DEV_FB: { ssize_t r = fb_read(f->off, buf, n); if (r > 0) f->off += r; return r; }
@@ -426,8 +430,9 @@ ssize_t file_write(struct file *f, const void *buf, size_t n) {
     if (nd->readonly) return -EROFS;
     switch (nd->dev) {
     case DEV_NULL: case DEV_ZERO: case DEV_RANDOM: return n;
+    case DEV_PTMX: return pty_master_write(f, buf, n);
     case DEV_TTY: {
-        int m = tty_resolve(nd->minor);
+        int m = f->pty_minor ? f->pty_minor : tty_resolve(nd->minor);
         return m < 0 ? m : tty_write(m, buf, n);
     }
     case DEV_FB: { ssize_t r = fb_write(f->off, buf, n); if (r > 0) f->off += r; return r; }
@@ -447,9 +452,10 @@ int file_readable(struct file *f) {
     if (f->type == F_PIPE_R) return f->pipe->rd != f->pipe->wr || !f->pipe->writers;
     if (f->type == F_SOCKET) return sock_readable(f);
     if (f->type == F_NODE && f->node->dev == DEV_TTY) {
-        int m = tty_resolve(f->node->minor);
+        int m = f->pty_minor ? f->pty_minor : tty_resolve(f->node->minor);
         return m < 0 ? 1 : tty_readable(m);
     }
+    if (f->type == F_NODE && f->node->dev == DEV_PTMX) return f->pty_minor && pty_master_ready(f);
     if (f->type == F_NODE && f->node->dev == DEV_INPUT) return input_readable();
     return 1;
 }
@@ -670,6 +676,8 @@ void vfs_finish(void) {
         ksnprintf(name, sizeof name, "/dev/tty%d", m);
         mkdev(name, DEV_TTY, m);
     }
+    if (!node_find("/dev/pts")) node_create("/dev/pts", S_IFDIR | 0755);
+    mkdev("/dev/ptmx", DEV_PTMX, 0);
     mkdev("/dev/null", DEV_NULL, 0); mkdev("/dev/zero", DEV_ZERO, 0);
     mkdev("/dev/urandom", DEV_RANDOM, 0); mkdev("/dev/random", DEV_RANDOM, 0);
     mkdev("/dev/kmsg", DEV_KMSG, 0);
