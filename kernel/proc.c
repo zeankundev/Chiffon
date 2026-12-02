@@ -9,9 +9,9 @@ static uint8_t kstacks[NPROC][KSTACK_SIZE] __attribute__((aligned(16)));
 #define PGDN(x) ((x) & ~(PAGE_SIZE - 1))
 #define PGUP(x) (((x) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 
-static struct vma *vma_left(struct mm *mm, uintptr_t s, int dev, int noexec) {
+static struct vma *vma_left(struct mm *mm, uintptr_t s, int dev, int noexec, int anon) {
     for (int i = 0; i < mm->nvma; i++)
-        if (mm->vma[i].end == s && mm->vma[i].dev == dev && mm->vma[i].noexec == noexec)
+        if (mm->vma[i].end == s && mm->vma[i].dev == dev && mm->vma[i].noexec == noexec && mm->vma[i].anon == anon)
             return &mm->vma[i];
     return 0;
 }
@@ -21,14 +21,14 @@ static const struct vma *vma_at(struct mm *mm, uintptr_t a) {
     return 0;
 }
 static int map_pages(struct mm *mm, uintptr_t va, size_t len, uintptr_t phys, int dev, int prot,
-                     int noexec) {
+                     int noexec, int anon) {
     if (!len || va < PAGE_SIZE || va >= USER_TOP || len > USER_TOP - va ||
         (prot & ~(VM_READ | VM_WRITE | VM_EXEC))) return -EINVAL;
     if ((prot & VM_EXEC) && ((prot & VM_WRITE) || dev || noexec)) return -EACCES;
     uintptr_t s = PGDN(va), e = PGUP(va + len);
     uintptr_t stack_base = USER_STACK_TOP - STACK_SIZE;
     if (s < stack_base && e > stack_base - PAGE_SIZE) return -EINVAL;
-    struct vma *left = vma_left(mm, s, dev, noexec);
+    struct vma *left = vma_left(mm, s, dev, noexec, anon);
     if (!left && mm->nvma >= NVMA) return -ENOMEM;
     if (!dev && (e - s) / PAGE_SIZE > pmm_free_count()) return -ENOMEM;
     for (uintptr_t a = s; a < e; a += PAGE_SIZE)
@@ -48,14 +48,17 @@ static int map_pages(struct mm *mm, uintptr_t va, size_t len, uintptr_t phys, in
         return -ENOMEM;
     }
     if (left) left->end = e;
-    else mm->vma[mm->nvma++] = (struct vma){s, e, dev, noexec};
+    else mm->vma[mm->nvma++] = (struct vma){s, e, dev, noexec, anon};
     return 0;
 }
 int mm_map_prot(struct mm *mm, uintptr_t va, size_t len, int prot) {
-    return map_pages(mm, va, len, 0, VMA_RAM, prot, 0);
+    return map_pages(mm, va, len, 0, VMA_RAM, prot, 0, ANON_NONE);
+}
+int mm_map_anon(struct mm *mm, uintptr_t va, size_t len, int prot, int kind) {
+    return map_pages(mm, va, len, 0, VMA_RAM, prot, 0, kind);
 }
 int mm_map_noexec(struct mm *mm, uintptr_t va, size_t len, int prot) {
-    return map_pages(mm, va, len, 0, VMA_RAM, prot, 1);
+    return map_pages(mm, va, len, 0, VMA_RAM, prot, 1, ANON_NONE);
 }
 int mm_map(struct mm *mm, uintptr_t va, size_t len) {
     return mm_map_prot(mm, va, len, VM_READ | VM_WRITE);
@@ -65,7 +68,7 @@ int mm_map_dev_prot(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa, int p
     if (!pa || ((pa | va) & (PAGE_SIZE - 1)) || len > USER_TOP || PGUP(len) > UINTPTR_MAX - pa)
         return -EINVAL;
     if (!writable && (prot & VM_WRITE)) return -EACCES;
-    return map_pages(mm, va, len, pa, writable ? VMA_DEVICE_RW : VMA_DEVICE_RO, prot, 1);
+    return map_pages(mm, va, len, pa, writable ? VMA_DEVICE_RW : VMA_DEVICE_RO, prot, 1, ANON_NONE);
 }
 int mm_map_dev(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa) {
     return mm_map_dev_prot(mm, va, len, pa, VM_READ | VM_WRITE, 1);
@@ -112,7 +115,7 @@ int mm_unmap(struct mm *mm, uintptr_t va, size_t len) {
         else if (v->start >= s) v->start = e;
         else if (v->end <= e) v->end = s;
         else {
-            mm->vma[mm->nvma++] = (struct vma){e, v->end, v->dev, v->noexec};
+            mm->vma[mm->nvma++] = (struct vma){e, v->end, v->dev, v->noexec, v->anon};
             v->end = s;
         }
     }

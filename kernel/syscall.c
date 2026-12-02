@@ -573,6 +573,7 @@ static long sys_mmap(uintptr_t addr, size_t len, int prot, int flags, long fd, l
     }
     int r;
     if (is_fb) r = mm_map_dev_prot(m, addr, len, fb_phys, prot, fb_writable);
+    else if (!f && (flags & 3) == 2) r = mm_map_anon(m, addr, len, prot, ANON_PRIVATE);
     else if (noexec) r = mm_map_noexec(m, addr, len, prot);
     else r = mm_map_prot(m, addr, len, prot);
     if (r) return r;
@@ -583,6 +584,42 @@ static long sys_mmap(uintptr_t addr, size_t len, int prot, int flags, long fd, l
     }
     if (!(flags & 0x10)) m->mmap_next = addr + len;
     return addr;
+}
+
+static long sys_mremap(uintptr_t addr, size_t old, size_t size, unsigned long flags) {
+    struct mm *m = cur->mm;
+    if ((flags & ~1ul) || (addr & (PAGE_SIZE - 1)) || addr >= USER_TOP ||
+        !old || old > USER_TOP - addr || !size || size > USER_TOP) return -EINVAL;
+    old = (old + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    size = (size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    int i;
+    for (i = 0; i < m->nvma; i++) {
+        struct vma *v = &m->vma[i];
+        if (v->anon == ANON_PRIVATE && v->start <= addr && addr + old <= v->end) break;
+    }
+    if (i == m->nvma) return -EFAULT;
+    if (size == old) return addr;
+    if (size < old) {
+        int r = mm_unmap(m, addr + size, old - size);
+        return r ? (long)r : (long)addr;
+    }
+    int prot = arch_page_prot(m->root, addr);
+    for (size_t off = PAGE_SIZE; off < old; off += PAGE_SIZE)
+        if (arch_page_prot(m->root, addr + off) != prot) return -EFAULT;
+    uintptr_t limit = USER_STACK_TOP - STACK_SIZE * 8;
+    if (addr <= limit && size <= limit - addr &&
+        !mm_map_anon(m, addr + old, size - old, prot, ANON_PRIVATE)) {
+        if (m->mmap_next == addr + old) m->mmap_next = addr + size;
+        return addr;
+    }
+    if (!(flags & 1)) return -ENOMEM;
+    long dst = sys_mmap(0, size, prot, 0x22, -1, 0);
+    if (dst < 0) return dst;
+    for (size_t off = 0; off < old; off += PAGE_SIZE)
+        mm_load_bytes(m, dst + off, P2V(arch_translate(m->root, addr + off)), PAGE_SIZE);
+    int r = mm_unmap(m, addr, old);
+    if (r) { mm_unmap(m, dst, size); return r; }
+    return dst;
 }
 
 /* ---- processes ---- */
@@ -1274,7 +1311,7 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_munmap: return mm_unmap(cur->mm, a0, a1);
     case SYS_mprotect: return mm_protect(cur->mm, a0, a1, a2);
     case SYS_madvise: return 0;
-    case SYS_mremap: return -ENOMEM;
+    case SYS_mremap: return sys_mremap(a0, a1, a2, a3);
 
     case SYS_flock: return sys_flock(a0, a1);
     case SYS_truncate: return sys_truncate(a0, a1);

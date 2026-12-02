@@ -180,7 +180,8 @@ void *krealloc(void *p, size_t n);
 enum { P_UNUSED, P_EMBRYO, P_RUNNABLE, P_RUNNING, P_SLEEPING, P_ZOMBIE };
 
 enum { VMA_RAM, VMA_DEVICE_RW, VMA_DEVICE_RO };
-struct vma { uintptr_t start, end; int dev, noexec; };   /* device pages are never freed to the PMM */
+enum anon_kind { ANON_NONE, ANON_PRIVATE };
+struct vma { uintptr_t start, end; int dev, noexec, anon; };   /* device pages are never freed to the PMM */
 struct mm {
     int refs;
     uintptr_t root;
@@ -291,6 +292,7 @@ int  futex_wake_key(void *key, int n);
 #define ETIMEDOUT 110
 #endif
 
+int mm_map_anon(struct mm *mm, uintptr_t va, size_t len, int prot, int kind);
 int  mm_map(struct mm *mm, uintptr_t va, size_t len);
 int  mm_map_prot(struct mm *mm, uintptr_t va, size_t len, int prot);
 int  mm_map_noexec(struct mm *mm, uintptr_t va, size_t len, int prot);
