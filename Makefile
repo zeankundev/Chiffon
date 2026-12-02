@@ -7,6 +7,9 @@ ifneq ($(filter aarch64 arm64 armv8l,$(HOSTARCH_RAW)),)
 else
   HOSTARCH := x86_64
 endif
+# Parallelize independent build targets by default; callers can override with JOBS=N or -jN.
+JOBS ?= 8
+MAKEFLAGS += -j$(JOBS)
 NEEDS_ENV := $(filter-out help new-env new-device clean,$(or $(MAKECMDGOALS),all))
 ifneq ($(NEEDS_ENV),)
   ifeq ($(wildcard $(ENVDIR)/chiffon.conf),)
@@ -265,7 +268,8 @@ clean:
 help:
 	@echo "Chiffon - a small Unix-like hybrid kernel + OS (c) 2026 zeankun"
 	@echo ""
-	@echo "- make [ENV=demo] : build the kernel and disk image for the given environment (default: demo)"
+	@echo "- make [ENV=demo] [JOBS=8] : build the kernel and disk image in parallel (default: 8 jobs)"
+	@echo "  Override parallelism with JOBS=N or make -jN"
 	@echo "- make new-env NAME=<name> : create a new environment with the given name"
 	@echo "- make new-device DEVICE=<name> : create a new device for the current environment"
 	@echo "- make run [ENV=demo] : run the kernel in QEMU on the serial console (if supported by the board)"
