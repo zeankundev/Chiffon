@@ -168,6 +168,7 @@ const char *cmdline_get(const char *key);
 void pmm_init(uintptr_t start, uintptr_t end);
 size_t pmm_add_range(uintptr_t start, uintptr_t end);   /* more usable RAM, e.g. PSRAM: frames added */
 uintptr_t pmm_alloc(void);
+int pmm_retain(uintptr_t pa);
 void pmm_free(uintptr_t pa);
 size_t pmm_free_count(void);
 size_t pmm_total_count(void);
@@ -180,7 +181,7 @@ void *krealloc(void *p, size_t n);
 enum { P_UNUSED, P_EMBRYO, P_RUNNABLE, P_RUNNING, P_SLEEPING, P_ZOMBIE };
 
 enum { VMA_RAM, VMA_DEVICE_RW, VMA_DEVICE_RO };
-enum anon_kind { ANON_NONE, ANON_PRIVATE };
+enum anon_kind { ANON_NONE, ANON_PRIVATE, ANON_SHARED };
 struct vma { uintptr_t start, end; int dev, noexec, anon; };   /* device pages are never freed to the PMM */
 struct mm {
     int refs;

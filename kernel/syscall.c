@@ -573,6 +573,7 @@ static long sys_mmap(uintptr_t addr, size_t len, int prot, int flags, long fd, l
     }
     int r;
     if (is_fb) r = mm_map_dev_prot(m, addr, len, fb_phys, prot, fb_writable);
+    else if (!f && (flags & 3) == 1) r = mm_map_anon(m, addr, len, prot, ANON_SHARED);
     else if (!f && (flags & 3) == 2) r = mm_map_anon(m, addr, len, prot, ANON_PRIVATE);
     else if (noexec) r = mm_map_noexec(m, addr, len, prot);
     else r = mm_map_prot(m, addr, len, prot);

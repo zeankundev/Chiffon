@@ -10,6 +10,8 @@
 #define MAXFRAMES CHI_MAXFRAMES
 #define MAXPRANGES 8
 static uint32_t bm[(MAXFRAMES + 31) / 32];
+/* Extra references beyond the allocation itself, indexed like the frame bitmap. */
+static uint8_t extra_refs[MAXFRAMES];
 struct prange { uintptr_t base; size_t first, n; };
 static struct prange pr[MAXPRANGES];
 static int npr;
@@ -80,6 +82,12 @@ uintptr_t pmm_alloc(void) {
     }
     return 0;
 }
+int pmm_retain(uintptr_t pa) {
+    long i = frame_index(pa);
+    if (i < 0 || !btst(i) || extra_refs[i] == UINT8_MAX) return -ENOMEM;
+    extra_refs[i]++;
+    return 0;
+}
 void pmm_free(uintptr_t pa) {
     if (pa & (PAGE_SIZE - 1)) {
         kprintf("mem: rejecting unaligned frame free %lx\n", pa);
@@ -94,6 +102,7 @@ void pmm_free(uintptr_t pa) {
         kprintf("mem: rejecting already free frame %lx\n", pa);
         return;
     }
+    if (extra_refs[i]) { extra_refs[i]--; return; }
     bclr((size_t)i); freec++;
 }
 size_t pmm_free_count(void) { return freec; }

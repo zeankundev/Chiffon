@@ -470,6 +470,11 @@ static struct mm *fork_mm(struct mm *pm) {
             uintptr_t src = arch_translate(pm->root, a);
             if (!src || arch_translate(cm->root, a)) continue;
             int prot = arch_page_prot(pm->root, a);
+            if (pm->vma[i].anon == ANON_SHARED) {
+                if (pmm_retain(src)) goto fork_fail;
+                if (arch_map(cm->root, a, src, prot)) { pmm_free(src); goto fork_fail; }
+                continue;
+            }
             uintptr_t dst = pmm_alloc();
             if (!dst) goto fork_fail;
             memcpy(P2V(dst), P2V(src), PAGE_SIZE);
