@@ -145,3 +145,7 @@
 #define STAT_SIZE 144
 #define CLONE_CTID_ARG(a3, a4) (a3)
 #define CLONE_TLS_ARG(a3, a4) (a4)
+
+#define SYS_epoll_create1 291
+#define SYS_epoll_ctl 233
+#define SYS_epoll_pwait 281

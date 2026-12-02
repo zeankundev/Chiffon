@@ -1339,6 +1339,19 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_fsync: case SYS_fdatasync: return sys_fsync(a0);
     case SYS_sync: return persist_sync_all();
     case SYS_umask: { int o = cur->umask; cur->umask = a0 & 0777; return o; }
+    case SYS_epoll_create1: {
+        if (a0 & ~O_CLOEXEC) return -EINVAL;
+        struct file *f = epoll_new();
+        if (!f) return -ENOMEM;
+        int fd = fd_install(f, 0, a0);
+        if (fd < 0) file_close(f);
+        return fd;
+    }
+    case SYS_epoll_ctl: return epoll_control(getfd(a0), a1, a2, getfd(a2), a3);
+#ifndef __aarch64__
+    case 232: return epoll_wait_events(getfd(a0), a1, a2, a3, 0, 0); /* epoll_wait */
+#endif
+    case SYS_epoll_pwait: return epoll_wait_events(getfd(a0), a1, a2, a3, a4, a5);
     case SYS_pselect6:  /* The optional temporary mask is currently ignored. */
         return sys_select(a0, a1, a2, a3, a4, 1000000000UL);
     case SYS_ppoll: {
@@ -1636,6 +1649,7 @@ void syscall_dispatch(struct trapframe *tf) {
         return;
     }
     long r = handle(tf, no, TF_A0(tf), TF_A1(tf), TF_A2(tf), TF_A3(tf), TF_A4(tf), TF_A5(tf));
+    epoll_refresh();
     if (r == -ENOSYS)
         kprintf("[chiffon] ENOSYS: syscall %ld (pid %d)\n", no, cur->pid);
     TF_RET(tf) = r;

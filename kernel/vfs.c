@@ -323,6 +323,7 @@ static ssize_t pipe_write(struct pipe *p, const void *buf, size_t n) {
 struct file *file_dup(struct file *f) { f->refs++; return f; }
 int file_close(struct file *f) {
     if (--f->refs > 0) return 0;
+    epoll_forget(f);
     int r = 0;
     if (f->type == F_NODE && f->node) {
         struct node *n = f->node;
@@ -448,7 +449,9 @@ ssize_t file_write(struct file *f, const void *buf, size_t n) {
     }
     return r;
 }
+int pipe_hangup(struct file *f) { return f->type == F_PIPE_R && !f->pipe->writers; }
 int file_readable(struct file *f) {
+    if (f->type == F_EPOLL) return epoll_readable(f);
     if (f->type == F_PIPE_R) return f->pipe->rd != f->pipe->wr || !f->pipe->writers;
     if (f->type == F_SOCKET) return sock_readable(f);
     if (f->type == F_NODE && f->node->dev == DEV_TTY) {
@@ -460,7 +463,8 @@ int file_readable(struct file *f) {
     return 1;
 }
 int file_writable(struct file *f) {
-    if (f->type == F_PIPE_R) return 0;
+    if (f->type == F_PIPE_R || f->type == F_EPOLL) return 0;
+    if (f->type == F_PIPE_W) return f->pipe->wr - f->pipe->rd < sizeof f->pipe->buf;
     if (f->type == F_SOCKET) return sock_writable(f);
     return 1;
 }

@@ -363,10 +363,10 @@ struct fs_driver {
     int (*read)(struct node *n, void *buf);
 };
 extern const struct fs_driver ext_driver;
-enum { F_NODE = 1, F_PIPE_R, F_PIPE_W, F_SOCKET };
+enum { F_NODE = 1, F_PIPE_R, F_PIPE_W, F_SOCKET, F_EPOLL };
 struct pipe;
 struct socket;
-struct file { int type, refs, flags, pty_minor; struct node *node; size_t off; struct pipe *pipe; struct socket *sock; };
+struct file { int type, refs, flags, pty_minor; struct node *node; size_t off; struct pipe *pipe; struct socket *sock; struct epoll *epoll; };
 
 void vfs_init(void);
 struct vfs_mount_snapshot;
@@ -383,6 +383,13 @@ struct node *node_find(const char *abs);
 struct node *node_create(const char *abs, uint32_t mode);
 int  node_unlink(struct node *n);
 int  vfs_open(const char *path, int flags, int mode, struct file **out);
+struct file *epoll_new(void);
+void epoll_forget(struct file *f);
+void epoll_refresh(void);
+int pipe_hangup(struct file *f);
+int epoll_readable(struct file *f);
+long epoll_control(struct file *epfd, int op, int fd, struct file *f, uintptr_t arg);
+long epoll_wait_events(struct file *f, uintptr_t out, int max, int ms, uintptr_t mask, size_t size);
 struct file *file_dup(struct file *f);
 int  file_close(struct file *f);
 ssize_t file_read(struct file *f, void *buf, size_t n);
