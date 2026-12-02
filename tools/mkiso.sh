@@ -1,17 +1,28 @@
 #!/bin/sh
-# Create a BIOS El Torito ISO for the x86_64 Multiboot kernel.
+# Create a BIOS El Torito ISO for an x86 Multiboot kernel.
 # grub-mkrescue supplies the El Torito boot image; the kernel itself is loaded
 # using GRUB's Multiboot 1 command.
 set -eu
 
-if [ "$#" -ne 2 ]; then
-    echo "usage: $0 KERNEL_ELF OUTPUT_ISO" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 4 ]; then
+    echo "usage: $0 KERNEL_ELF OUTPUT_ISO [x86|x86_64] [auto|initramfs]" >&2
     exit 2
 fi
 
 kernel=$1
 output=$2
+arch=${3:-x86_64}
+root=${4:-initramfs}
 grub_mkrescue=${GRUB_MKRESCUE:-grub-mkrescue}
+
+case "$arch" in
+    x86|x86_64) ;;
+    *) echo "error: unsupported ISO architecture: $arch" >&2; exit 2 ;;
+esac
+case "$root" in
+    auto|initramfs) ;;
+    *) echo "error: unsupported root selection: $root" >&2; exit 2 ;;
+esac
 
 if ! command -v "$grub_mkrescue" >/dev/null 2>&1; then
     echo "error: $grub_mkrescue is required (install grub-pc-bin and xorriso in WSL)" >&2
@@ -27,10 +38,19 @@ trap 'rm -rf "$stage"' EXIT HUP INT TERM
 mkdir -p "$stage/boot/grub" "$(dirname "$output")"
 cp "$kernel" "$stage/boot/chiffon.elf"
 
-cat > "$stage/boot/grub/grub.cfg" <<'EOF'
+cat > "$stage/boot/grub/grub.cfg" <<EOF
 set timeout=0
 set default=0
+EOF
 
+if [ "$arch" = x86 ]; then
+    cat >> "$stage/boot/grub/grub.cfg" <<'EOF'
+serial --unit=0 --speed=115200
+terminal_input serial
+terminal_output serial
+EOF
+else
+    cat >> "$stage/boot/grub/grub.cfg" <<'EOF'
 # Request a pixel framebuffer from the firmware/VESA before handing off to
 # the kernel.  This is essential on machines that do not forward legacy VGA
 # text mode (0xB8000) to the display, such as VirtualBox (VMSVGA/VBoxSVGA),
@@ -49,11 +69,20 @@ if loadfont /boot/grub/fonts/unicode.pf2; then
 fi
 
 set gfxpayload=1024x768x32,1024x768x24,800x600x32,800x600x24,640x480x32,640x480x24
+EOF
+fi
 
-menuentry "Chiffon x86_64" {
+cat >> "$stage/boot/grub/grub.cfg" <<EOF
+menuentry "Chiffon $arch" {
+EOF
+if [ "$arch" != x86 ]; then
+    cat >> "$stage/boot/grub/grub.cfg" <<'EOF'
     insmod all_video
     set gfxpayload=keep
-    multiboot /boot/chiffon.elf root=initramfs
+EOF
+fi
+cat >> "$stage/boot/grub/grub.cfg" <<EOF
+    multiboot /boot/chiffon.elf root=$root
     boot
 }
 EOF

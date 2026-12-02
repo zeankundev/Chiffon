@@ -204,7 +204,7 @@ long dev_irq_wait(unsigned irq) {
 
 void dev_driver_cleanup(struct proc *p) {
     if (!p) return;
-#ifdef __x86_64__
+#if ARCH_X86_64 || ARCH_X86
     if (cap_check(p, CHI_CAP_DRIVER, DEV_TYPE_HID, 0)) usb_hid_reset();
 #endif
     p->ncaps = 0;

@@ -1,7 +1,7 @@
 /* Guest check for clock selection and bounded sleep arguments. */
 #include "libchiffon.h"
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 #define CLOCK_GETTIME 228
 #define CLOCK_NANOSLEEP 230
 #define GETTIMEOFDAY 96

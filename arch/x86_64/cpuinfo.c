@@ -1,4 +1,3 @@
-#include <string.h>
 #include "cpuinfo.h"
 #include "kernel.h"   /* TODO: adjust to Chiffon's header */
 

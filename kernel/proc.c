@@ -425,6 +425,11 @@ void proc_user_return(struct trapframe *tf) {
         tf->rsp = sp;
         tf->rdi = sig;
         tf->rflags &= ~((1UL << 8) | (1UL << 10)); /* TF and DF */
+#elif ARCH_X86
+        uint32_t user_frame[2] = {(uint32_t)action.restorer, (uint32_t)sig};
+        uintptr_t sp = (tf->esp - sizeof user_frame) & ~(uintptr_t)15;
+        if (mm_copyout(p->mm, sp, user_frame, sizeof user_frame)) proc_exit(11);
+        tf->esp = sp;
 #else
         tf->sp &= ~(uintptr_t)15;
         tf->x[0] = sig;
@@ -659,13 +664,29 @@ int proc_thread(struct trapframe *tf, unsigned long flags, uintptr_t stack, uint
 #define PF_W 2
 #define PF_R 4
 #define PIE_BASE    0x0000000000400000UL   /* load address of a position-independent (ET_DYN) program */
+#if ARCH_X86
+#define INTERP_BASE 0x60000000UL
+#else
 #define INTERP_BASE 0x0000555500000000UL   /* load address of the dynamic loader named by PT_INTERP */
+#endif
 
+#if ARCH_X86
+typedef uint32_t exec_word;
+struct ehdr { uint8_t ident[16]; uint16_t type, machine; uint32_t version, entry, phoff, shoff, flags; uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx; };
+struct phdr { uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align; };
+#else
+typedef uint64_t exec_word;
 struct ehdr { uint8_t ident[16]; uint16_t type, machine; uint32_t version; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx; };
 struct phdr { uint32_t type, flags; uint64_t offset, vaddr, paddr, filesz, memsz, align; };
+#endif
 
 static int elf_header_ok(const struct ehdr *eh, size_t sz) {
-    return sz >= sizeof *eh && !memcmp(eh->ident, "\177ELF", 4) && eh->ident[4] == 2 &&
+    return sz >= sizeof *eh && !memcmp(eh->ident, "\177ELF", 4) &&
+#if ARCH_X86
+           eh->ident[4] == 1 &&
+#else
+           eh->ident[4] == 2 &&
+#endif
            eh->ident[5] == 1 && eh->ident[6] == 1 && eh->version == 1 &&
            eh->ehsize == sizeof *eh && eh->machine == ELF_MACHINE &&
            eh->phentsize == sizeof(struct phdr) && eh->phoff >= sizeof *eh &&
@@ -849,13 +870,13 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     const int naux = 15;
     size_t W = 1 + (argc + 1) + (envc + 1) + 2 * naux;
     uintptr_t top = USER_STACK_TOP, strb = top - S, rndp = (strb - 16) & ~15UL;
-    uintptr_t sp = (rndp - W * 8) & ~15UL;
+    uintptr_t sp = (rndp - W * sizeof(exec_word)) & ~15UL;
     size_t total = top - sp;
     if (total > STACK_SIZE) { r = -ENOMEM; goto fail; }
     uint8_t *buf = kmalloc(total);
     if (!buf) { r = -ENOMEM; goto fail; }
     memset(buf, 0, total);
-    uint64_t *w = (uint64_t *)buf;
+    exec_word *w = (exec_word *)buf;
     uintptr_t sa = strb; size_t k = 0;
     w[k++] = argc;
     for (int i = 0; i < argc; i++) { w[k++] = sa; size_t l = strlen(argv[i]) + 1; memcpy(buf + (sa - sp), argv[i], l); sa += l; }
@@ -867,7 +888,7 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     uint64_t random[2];
     kernel_random_fill(random, sizeof random);
     memcpy(buf + (rndp - sp), random, sizeof random);
-    uint64_t aux[][2] = {
+    exec_word aux[][2] = {
         {AT_PHDR, phdr_va}, {AT_PHENT, sizeof(struct phdr)}, {AT_PHNUM, eh->phnum}, {AT_PAGESZ, PAGE_SIZE},
         {AT_BASE, interp_base}, {AT_ENTRY, eh->entry + bias}, {AT_UID, 0}, {AT_EUID, 0}, {AT_GID, 0}, {AT_EGID, 0},
         {AT_SECURE, 0}, {AT_RANDOM, rndp},

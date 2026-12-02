@@ -169,7 +169,7 @@ void kmain(uintptr_t bootinfo) {
     arch_init();
     board_init();
     ipc_init();
-#ifdef __x86_64__
+#if ARCH_X86_64 || ARCH_X86
     usb_hid_init();
 #endif
     console_services_init();

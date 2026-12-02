@@ -99,7 +99,7 @@ void pmm_free(uintptr_t pa) {
 size_t pmm_free_count(void) { return freec; }
 size_t pmm_total_count(void) { return nframes; }
 
-struct hdr { size_t size, free; };
+struct hdr { size_t size, free; } __attribute__((aligned(16)));
 
 /* Kernel heap: one or more independent regions, each a chain of blocks.  The first region is
  * given by heap_init(); heap_add_region() adds more (for example from external RAM). */

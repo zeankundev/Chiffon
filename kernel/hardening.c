@@ -12,6 +12,17 @@ int hardware_random_word(uint64_t *out) {
         __asm__ volatile("rdrand %0; setc %1" : "=&r"(word), "=qm"(ok) :: "cc");
         if (ok) { *out = word; return 0; }
     }
+#elif ARCH_X86
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (!(c & (1u << 30))) return -ENOSYS;
+    for (int i = 0; i < 10; i++) {
+        unsigned char ok0, ok1;
+        uint32_t lo, hi;
+        __asm__ volatile("rdrand %0; setc %1; rdrand %2; setc %3"
+                         : "=&r"(lo), "=qm"(ok0), "=&r"(hi), "=qm"(ok1) :: "cc");
+        if (ok0 && ok1) { *out = (uint64_t)hi << 32 | lo; return 0; }
+    }
 #elif ARCH_AARCH64
     uint64_t features;
     __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(features));
@@ -90,6 +101,10 @@ static void rng_absorb(uint64_t w) {
 
 static uint64_t rng_timebase(void) {
 #if ARCH_X86_64
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+#elif ARCH_X86
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;

@@ -1,7 +1,7 @@
 <img width="1396" height="404" alt="image" src="https://github.com/user-attachments/assets/3a527007-f556-43cf-86a2-f10c9f621caa" />
 
 # Chiffon
-A Unix-like **hybrid kernel** (microkernel core with kernel-space essential services and user-space device servers reached through IPC) + operating system for aarch64 and x86_64.
+A Unix-like **hybrid kernel** (microkernel core with kernel-space essential services and user-space device servers reached through IPC) + operating system for aarch64, x86_64, and 32-bit x86.
 
 ## How it works
 
@@ -14,6 +14,7 @@ To build the `demo` environment, only run this.
 ```bash
 make run      # Standard boot: serial console (UART)
 make run-gfx  # Graphical boot: framebuffer window + keyboard
+make run ARCH=x86  # 32-bit x86 PC target (PAE/NX CPU required)
 ```
 
 To build your own environment, either run any of these commands.
@@ -48,12 +49,12 @@ In the guest, `wget https://example.com/` should succeed and
 For milkOS 2, use `ENV=milkos2` with the same TLS inputs and supply the
 environment's `MUSL` and `OPENRC_STAGE` paths.
 
-## Bootable x86_64 ISO on Windows
+## Bootable x86 ISO
 
-`make iso` creates `build/<environment>/x86_64-<device>/chiffon-x86_64.iso`.
-It is a BIOS El Torito CD image, loaded by GRUB via Multiboot 1. The target
-embeds the selected environment as an initramfs, so no separate disk image is
-needed to boot it.
+`make iso ARCH=x86_64` or `make iso ARCH=x86` creates a BIOS El Torito image,
+loaded by GRUB via Multiboot 1. The selected environment is embedded as an
+initramfs. The 32-bit target requires a PAE- and NX-capable CPU and maps up to
+1 GiB of physical RAM; it uses the project's 32-bit user-program ABI.
 
 The project is being used from Windows, but GRUB's ISO authoring tools are
 Linux tools. Run the following once from an Ubuntu WSL terminal (not PowerShell):
@@ -63,6 +64,7 @@ sudo apt update
 sudo apt install -y grub-pc-bin grub-common xorriso make gcc binutils cpio
 cd /mnt/c/Users/Zean/Chiffon
 make ENV=demo ARCH=x86_64 iso
+make ENV=demo ARCH=x86 iso
 ```
 
 Test the resulting ISO from the same WSL terminal (install `qemu-system-x86`
@@ -70,12 +72,11 @@ if necessary):
 
 ```bash
 qemu-system-x86_64 -m 256 -cdrom build/demo/x86_64-qemu/chiffon-x86_64.iso -serial stdio -no-reboot
+qemu-system-i386 -m 256 -cdrom build/demo/x86-qemu/chiffon-x86.iso -serial stdio -no-reboot
 ```
 
-This currently supports **x86_64 (x64)** only. Chiffon has no i386/32-bit x86
-kernel target yet, so `ARCH=x86` cannot produce an ISO. The ISO itself uses a
-standard BIOS El Torito boot image intended for BIOS-compatible x64 systems.
-Physical laptop operation awaits a hardware test.
+The 32-bit image targets BIOS-compatible x86 systems; physical machine support
+and devices beyond the QEMU PC profile require separate hardware testing.
 
 ## Contributing with AI
 Yes, you are **allowed and encouraged** to deliver AI-generated code changes. Please verify and document implementation details in [AGENTS.md](AGENTS.md) and [PLAN.md](PLAN.md).

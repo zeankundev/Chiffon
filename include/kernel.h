@@ -122,8 +122,16 @@ typedef long off_t;
 #define EVQ 256
 #define CHI_HEAP_MAX (128UL << 20)
 #endif
+#if ARCH_X86
+#define USER_STACK_TOP 0xBFFFF000UL
+#define MMAP_BASE      0x40000000UL
+#elif ARCH_X86_64
 #define USER_STACK_TOP 0x00007FFFFFFFF000UL
 #define MMAP_BASE      0x0000002000000000UL
+#else
+#define USER_STACK_TOP 0x00007FFFFFFFF000UL
+#define MMAP_BASE      0x0000002000000000UL
+#endif
 
 #define MAX_PROC_CAPS 8
 struct proc_cap {

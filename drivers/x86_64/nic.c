@@ -3,7 +3,11 @@
 #include "drivers/x86io.h"
 #include "drivers/x86_nic.h"
 
+#if ARCH_X86
+#define KERNEL_VMA 0xC0000000UL
+#else
 #define KERNEL_VMA 0xFFFFFFFF80000000UL
+#endif
 
 uintptr_t nic_dma_addr(const void *p) {
     uintptr_t va = (uintptr_t)p;

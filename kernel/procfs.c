@@ -69,7 +69,7 @@ void procfs_refresh(void) {
             uint32_t mhz = c ? c->mhz : 0;
             uint32_t cache = c ? (c->cache_l3_kb ? c->cache_l3_kb : c->cache_l2_kb) : 0;
             uint32_t cores = c ? c->cores_per_pkg : 0;
-#if ARCH_X86_64
+#if ARCH_X86_64 || ARCH_X86
             uint32_t apic = c ? c->apic_or_mpidr : 0;
             used += ksnprintf(cpuinfo + used, room,
                 "processor\t: %d\n"

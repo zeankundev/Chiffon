@@ -2,7 +2,11 @@
 #include "kernel.h"
 
 #define BOOTMEM_RANGES 32
-#define BOOTMEM_LIMIT (1UL << 32)  /* both QEMU targets map 4 GiB during boot */
+#if ARCH_X86
+#define BOOTMEM_LIMIT ARCH_PHYS_LIMIT
+#else
+#define BOOTMEM_LIMIT (1ULL << 32)  /* QEMU x86_64 maps 4 GiB during boot */
+#endif
 
 struct boot_range { uintptr_t start, end; };
 struct bootmem {

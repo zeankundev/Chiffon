@@ -4,6 +4,8 @@ ENVDIR := env/$(ENV)
 HOSTARCH_RAW := $(shell uname -m)
 ifneq ($(filter aarch64 arm64 armv8l,$(HOSTARCH_RAW)),)
   HOSTARCH := aarch64
+else ifneq ($(filter i386 i486 i586 i686,$(HOSTARCH_RAW)),)
+  HOSTARCH := x86
 else
   HOSTARCH := x86_64
 endif
@@ -25,17 +27,18 @@ DEVICE := $(strip $(or $(DEVICE),qemu))
 FS     := $(strip $(or $(FS),ext4))
 SIZE   := $(strip $(SIZE))
 MBR    := $(strip $(MBR))
-CROSS  ?= $(if $(filter-out $(HOSTARCH),$(ARCH)),$(ARCH)-linux-gnu-)
+CROSS  ?= $(if $(filter $(ARCH),x86),,$(if $(filter-out $(HOSTARCH),$(ARCH)),$(ARCH)-linux-gnu-))
 
-ifeq ($(filter $(ARCH),x86_64 aarch64),)
-  $(error ARCH must be x86_64 or aarch64 (got '$(ARCH)'))
+ifeq ($(filter $(ARCH),x86 x86_64 aarch64),)
+  $(error ARCH must be x86, x86_64 or aarch64 (got '$(ARCH)'))
 endif
 ifeq ($(filter $(FS),ext2 ext3 ext4 initramfs),)
   $(error FS must be ext2, ext3, ext4 or initramfs (got '$(FS)'))
 endif
 
 # ---- board: custom (env/<ENV>/device/<DEVICE>) wins over built-in (device/<ARCH>/<DEVICE>) ----
-BOARD_DIR := $(firstword $(wildcard $(ENVDIR)/device/$(DEVICE)) $(wildcard device/$(ARCH)/$(DEVICE)))
+BOARD_ARCH := $(if $(filter x86,$(ARCH)),x86_64,$(ARCH))
+BOARD_DIR := $(firstword $(wildcard $(ENVDIR)/device/$(DEVICE)) $(wildcard device/$(ARCH)/$(DEVICE)) $(wildcard device/$(BOARD_ARCH)/$(DEVICE)))
 ifneq ($(NEEDS_ENV),)
   ifeq ($(BOARD_DIR),)
     $(error No board '$(DEVICE)' for $(ARCH). Built in: $(notdir $(wildcard device/$(ARCH)/*)). Custom: make new-device ENV=$(ENV) DEVICE=$(DEVICE))
@@ -55,7 +58,7 @@ ifeq ($(CC),cc)
   CC := $(CROSS)gcc
 endif
 ifeq ($(origin LD),default)
-  LD := $(CROSS)ld
+  LD := $(CROSS)ld $(if $(filter x86,$(ARCH)),-m elf_i386)
 endif
 OBJCOPY ?= $(CROSS)objcopy
 HOSTCC ?= cc
@@ -86,6 +89,9 @@ CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-func
 ifeq ($(ARCH),x86_64)
   CFLAGS += -mno-red-zone -mcmodel=kernel -mstack-protector-guard=global
   KEXT := bin
+else ifeq ($(ARCH),x86)
+  CFLAGS += -m32 -mno-sse -mno-mmx -mstack-protector-guard=global
+  KEXT := bin
 else
   CFLAGS += -mcmodel=small -mstrict-align -mno-outline-atomics -DBOOT_DEVICE_GB_MASK=$(BOOT_DEVICE_GB_MASK) \
             -DIMAGE_TEXT_OFFSET=$(shell printf '0x%x' $$(( $(LOAD_ADDR) & 0x1fffff )))
@@ -101,9 +107,11 @@ KERNEL := $(B)/chiffon.$(KEXT)
 DISKIMG := $(if $(filter initramfs,$(FS)),,$(B)/disk.img)
 DISK    := $(DISKIMG)
 DISKARGS = $(if $(DISK),$(DISKARGS_FMT))
-ISO := $(B)/chiffon-x86_64.iso
+ISO := $(B)/chiffon-$(ARCH).iso
 
-SRC_K := $(wildcard kernel/*.c) $(wildcard arch/$(ARCH)/*.c) $(wildcard drivers/$(ARCH)/*.c)
+DRIVER_ARCH := $(if $(filter x86,$(ARCH)),x86_64,$(ARCH))
+ARCH_SHARED := $(if $(filter x86,$(ARCH)),arch/x86_64/cpuid.c)
+SRC_K := $(wildcard kernel/*.c) $(wildcard arch/$(ARCH)/*.c) $(ARCH_SHARED) $(wildcard drivers/$(DRIVER_ARCH)/*.c)
 SRC_S := $(wildcard arch/$(ARCH)/*.S) kernel/initrd.S
 SRC_B := $(wildcard $(BOARD_DIR)/*.c) $(wildcard $(BOARD_DIR)/*.S)
 OBJ := $(patsubst %.c,$(B)/%.o,$(SRC_K)) $(patsubst %.S,$(B)/%.o,$(SRC_S)) \
@@ -115,6 +123,9 @@ UCC ?= $(CROSS)gcc
 UCFLAGS := -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -no-pie -O2 \
            $(shell $(UCC) -fno-tree-loop-distribute-patterns -E -x c /dev/null -o /dev/null 2>/dev/null && echo -fno-tree-loop-distribute-patterns) \
            -Wno-unused-command-line-argument -Iuserland -Iinclude
+ifeq ($(ARCH),x86)
+  UCFLAGS += -m32
+endif
 USER_SRC := $(wildcard $(ENVDIR)/src/*.c)
 USER_BIN := $(patsubst $(ENVDIR)/src/%.c,$(B)/userland/%,$(USER_SRC))
 ifneq ($(filter $(ENV),demo milkos),)
@@ -123,7 +134,11 @@ endif
 ENV_FILES := $(shell find $(ENVDIR)/rootfs -type f 2>/dev/null) $(wildcard $(ENVDIR)/build.sh)
 
 .DEFAULT_GOAL := all
+ifeq ($(ARCH),x86)
+all: $(KERNEL) $(DISKIMG) $(ISO)
+else
 all: $(KERNEL) $(DISKIMG)
+endif
 	@echo ""
 	@echo "Built env '$(ENV)': $(ARCH) / $(DEVICE) / $(FS)"
 	@echo "  kernel: $(KERNEL)$(if $(DISKIMG),\n  disk:   $(DISKIMG))"
@@ -233,11 +248,13 @@ run-gfx: all
 # A BIOS El Torito ISO.  It is always built from an initramfs image so it is
 # self-contained rather than depending on the normal ATA/virtio disk image.
 iso:
-	@if [ "$(ARCH)" != "x86_64" ]; then echo "error: ISO boot is currently supported only for ARCH=x86_64" >&2; exit 2; fi
-	@$(MAKE) --no-print-directory ENV=$(ENV) ARCH=x86_64 DEVICE=$(DEVICE) FS=initramfs BUILD=$(BUILD) iso-image
+	@if [ "$(ARCH)" != "x86_64" ] && [ "$(ARCH)" != "x86" ]; then echo "error: ISO boot is currently supported only for x86 targets" >&2; exit 2; fi
+	@$(MAKE) --no-print-directory ENV=$(ENV) ARCH=$(ARCH) DEVICE=$(DEVICE) FS=initramfs BUILD=$(BUILD) iso-image
 
-iso-image: $(KERNEL) tools/mkiso.sh
-	sh tools/mkiso.sh "$(B)/chiffon.elf" "$(ISO)"
+$(ISO): $(KERNEL) $(B)/config.stamp tools/mkiso.sh
+	sh tools/mkiso.sh "$(B)/chiffon.elf" "$@" "$(ARCH)" "$(if $(filter initramfs,$(FS)),initramfs,auto)"
+
+iso-image: $(ISO)
 
 new-env:
 	@test -n "$(NAME)" || { echo "Usage: make new-env NAME=<name>"; exit 1; }
@@ -253,9 +270,9 @@ new-device:
 	@test -n "$(DEVICE)" || { echo "Usage: make new-device DEVICE=<name>"; exit 1; }
 	@test -d env/$(ENV) || { echo "no env/$(ENV): make new-env NAME=$(ENV) first"; exit 1; }
 	@test ! -e env/$(ENV)/device/$(DEVICE) || { echo "env/$(ENV)/device/$(DEVICE) already exists"; exit 1; }
-	@test -d device/$(ARCH)/$(or $(BASE),qemu) || { echo "no built-in board device/$(ARCH)/$(or $(BASE),qemu) to start from"; exit 1; }
+	@test -d device/$(if $(wildcard device/$(ARCH)/$(or $(BASE),qemu)),$(ARCH),$(BOARD_ARCH))/$(or $(BASE),qemu) || { echo "no built-in board device for $(ARCH)/$(or $(BASE),qemu)"; exit 1; }
 	mkdir -p env/$(ENV)/device
-	cp -R device/$(ARCH)/$(or $(BASE),qemu) env/$(ENV)/device/$(DEVICE)
+	cp -R device/$(if $(wildcard device/$(ARCH)/$(or $(BASE),qemu)),$(ARCH),$(BOARD_ARCH))/$(or $(BASE),qemu) env/$(ENV)/device/$(DEVICE)
 	@sed -i 's|^DEVICE=.*|DEVICE=$(DEVICE)|; s|^ARCH=.*|ARCH=$(ARCH)|' env/$(ENV)/chiffon.conf
 	@echo "Created env/$(ENV)/device/$(DEVICE)"
 # Raspberry Pi with no SD card: stage kernel8.img + config.txt + firmware for rpiboot.
@@ -274,7 +291,7 @@ help:
 	@echo "- make new-device DEVICE=<name> : create a new device for the current environment"
 	@echo "- make run [ENV=demo] : run the kernel in QEMU on the serial console (if supported by the board)"
 	@echo "- make run-gfx [ENV=demo] : run the kernel in QEMU with a window (framebuffer console + keyboard)"
-	@echo "- make iso [ENV=demo] : build a self-contained x86_64 BIOS El Torito ISO (requires WSL GRUB tools)"
+	@echo "- make iso [ENV=demo] : build a self-contained x86 BIOS El Torito ISO for ARCH=x86 or x86_64 (requires GRUB tools)"
 	@echo "- make bootdir [ENV=rpi] FIRMWARE=<dir> : stage a Raspberry Pi boot directory for rpiboot"
 	@echo "- make ENV=tiny run : 1 MiB profile (PROFILE=tiny, MEM=1), see env/tiny"
 	@echo "- make clean : remove all build artifacts"

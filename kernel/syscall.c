@@ -599,7 +599,7 @@ static long copy_strv(uintptr_t uv, char ***out) {
     if (!v) return -ENOMEM;
     memset(v, 0, 257 * sizeof(char *));
     while (uv) {
-        if (!uok(uv, 8)) { n = -EFAULT; break; }
+        if (!uok(uv, sizeof(uintptr_t))) { n = -EFAULT; break; }
         uintptr_t s = ((uintptr_t *)uv)[0];
         if (!s) break;
         if (n >= 256) { n = -ENAMETOOLONG; break; }
@@ -613,7 +613,7 @@ static long copy_strv(uintptr_t uv, char ***out) {
         r = ustrcpy(tmp, s, len + 1);
         if (r) { kfree(tmp); n = r; break; }
         v[n++] = tmp;
-        uv += 8;
+        uv += sizeof(uintptr_t);
     }
     if (n < 0) { for (int i = 0; v[i]; i++) kfree(v[i]); kfree(v); return n; }
     *out = v;

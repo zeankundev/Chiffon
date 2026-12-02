@@ -1,5 +1,5 @@
 #pragma once
-typedef unsigned long size_t;
+typedef __SIZE_TYPE__ size_t;
 typedef long ssize_t;
 #include "uapi/chiffon_abi.h"
 
@@ -16,6 +16,25 @@ static inline long ksys(long n, long a, long b, long c, long d, long e, long f) 
     return ret;
 }
 __asm__(".globl _start\n_start:\n xor %ebp,%ebp\n mov (%rsp),%rdi\n lea 8(%rsp),%rsi\n and $-16,%rsp\n call chiffon_entry\n");
+#elif defined(__i386__)
+enum { CF_read = 0, CF_write = 1, CF_close = 3, CF_clone = 56, CF_execve = 59, CF_exit = 60, CF_wait4 = 61,
+       CF_uname = 63, CF_getcwd = 79, CF_chdir = 80, CF_reboot = 169, CF_getdents64 = 217, CF_openat = 257,
+       CF_mkdirat = 258, CF_pipe2 = 293, CF_dup3 = 292, CF_getpid = 39,
+       CF_ioctl = 16, CF_mmap = 9, CF_munmap = 11, CF_nanosleep = 35,
+       CF_unlinkat = 263, CF_symlinkat = 266, CF_renameat = 264, CF_fchmodat = 268, CF_sync = 162, CF_fsync = 74 };
+extern long chiffon_i386_ksys(long, long, long, long, long, long, long);
+static inline long ksys(long n, long a, long b, long c, long d, long e, long f) {
+    return chiffon_i386_ksys(n, a, b, c, d, e, f);
+}
+__asm__(".text\n"
+        ".globl chiffon_i386_ksys\n"
+        "chiffon_i386_ksys:\n"
+        " push %ebp\n push %edi\n push %esi\n push %ebx\n"
+        " mov 20(%esp),%eax\n mov 24(%esp),%ebx\n mov 28(%esp),%ecx\n"
+        " mov 32(%esp),%edx\n mov 36(%esp),%esi\n mov 40(%esp),%edi\n mov 44(%esp),%ebp\n"
+        " int $0x80\n"
+        " pop %ebx\n pop %esi\n pop %edi\n pop %ebp\n ret\n");
+__asm__(".globl _start\n_start:\n mov %esp,%eax\n and $-16,%esp\n lea 4(%eax),%edx\n push %edx\n push (%eax)\n call chiffon_entry\n");
 #elif defined(__aarch64__)
 enum { CF_read = 63, CF_write = 64, CF_close = 57, CF_clone = 220, CF_execve = 221, CF_exit = 93, CF_wait4 = 260,
        CF_uname = 160, CF_getcwd = 17, CF_chdir = 49, CF_reboot = 142, CF_getdents64 = 61, CF_openat = 56,
@@ -97,7 +116,7 @@ static inline long chiffon_dev_info(int type, void *info) {
     return ksys(CSYS_dev_info, type, (long)info, 0, 0, 0, 0);
 }
 static inline int chiffon_kill(int pid, int sig) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
     return ksys(62 /* SYS_kill */, pid, sig, 0, 0, 0, 0);
 #elif defined(__aarch64__)
     return ksys(129 /* SYS_kill */, pid, sig, 0, 0, 0, 0);
@@ -109,10 +128,15 @@ static inline unsigned long chiffon_cycles(void) {
     unsigned long val;
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(val));
     return val;
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) || defined(__i386__)
     unsigned int lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+#if defined(__i386__)
+    (void)hi;
+    return lo;
+#else
     return ((unsigned long)hi << 32) | lo;
+#endif
 #else
     return 0;
 #endif
@@ -123,7 +147,7 @@ static inline unsigned long chiffon_timer_freq(void) {
     unsigned long freq;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     return freq ? freq : 62500000UL;
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) || defined(__i386__)
     return 2000000000UL;
 #else
     return 1000000UL;

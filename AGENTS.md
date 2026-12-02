@@ -3,7 +3,7 @@
 ## 1. Architecture Overview
 Chiffon is a Unix-like **hybrid kernel** (microkernel core + kernel-space core subsystems + user-space device driver servers reached through IPC).
 
-- **Primary Architecture:** `aarch64` (QEMU `virt`, Cortex-A72, GICv2, PL011 UART). `x86_64` (QEMU PC, Multiboot) supported.
+- **Architectures:** `aarch64` (QEMU `virt`, Cortex-A72, GICv2, PL011 UART), `x86_64` (QEMU PC, Multiboot), and `x86` (32-bit protected mode, Multiboot, PAE/NX, up to 1 GiB direct-mapped RAM).
 - **Microkernel Core:** Process scheduler, physical frame allocator (PMM), virtual memory management (VMM), IPC subsystem, and capability manager.
 - **Hybrid Driver Model:**
   - Boot, exception/IRQ dispatch, process management, VFS, block/storage, the network stack, primary input, TTY/VT and timers operate in kernel space.

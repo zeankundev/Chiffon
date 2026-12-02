@@ -1,7 +1,7 @@
 /* Guest smoke check for ordinary mapping and protection syscall behavior. */
 #include "libchiffon.h"
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 #define MPROTECT_SYSCALL 10
 #elif defined(__aarch64__)
 #define MPROTECT_SYSCALL 226

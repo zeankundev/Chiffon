@@ -57,10 +57,25 @@ static void mb_memory_map(uintptr_t start, size_t size) {
         memcpy(&base, p + 4, sizeof base);
         memcpy(&bytes, p + 12, sizeof bytes);
         memcpy(&type, p + 20, sizeof type);
-        if (type == 1)
+        if (type == 1) {
+#if ARCH_X86
+            if (base < ARCH_PHYS_LIMIT) {
+                if (bytes > ARCH_PHYS_LIMIT - base) bytes = ARCH_PHYS_LIMIT - base;
+                bootmem_add(memory.ram, &memory.nram, base, bytes);
+            }
+#else
             bootmem_add(memory.ram, &memory.nram, base, bytes);
-        else
+#endif
+        } else {
+#if ARCH_X86
+            if (base < ARCH_PHYS_LIMIT) {
+                if (bytes > ARCH_PHYS_LIMIT - base) bytes = ARCH_PHYS_LIMIT - base;
+                bootmem_add(memory.reserved, &memory.nreserved, base, bytes);
+            }
+#else
             bootmem_add(memory.reserved, &memory.nreserved, base, bytes);
+#endif
+        }
         p += sizeof length + length;
         size -= sizeof length + length;
     }
@@ -113,10 +128,20 @@ void board_early_init(uintptr_t mbi) {
     if (flags & (1u << 12)) {
         uint64_t base;
         memcpy(&base, (const uint8_t *)m + 88, sizeof base);
+#if ARCH_X86
+        uintptr_t fb_bytes = (uintptr_t)m[24] * m[26];
+        if (base < ARCH_PHYS_LIMIT && fb_bytes <= ARCH_PHYS_LIMIT - base)
+            bootmem_add(memory.reserved, &memory.nreserved, (uintptr_t)base, fb_bytes);
+#else
         bootmem_add(memory.reserved, &memory.nreserved, base, (uint64_t)m[24] * m[26]);
+#endif
         mb_fb_boot_info(m);
     }
+#if ARCH_X86
+    bootmem_prepare(&memory, ARCH_PHYS_LIMIT);
+#else
     bootmem_prepare(&memory, 0xC0000000UL);                       /* leave the PCI hole unused */
+#endif
 }
 void board_mem_range(uintptr_t *s, uintptr_t *e) { bootmem_get(&memory, 0, s, e); }
 int board_mem_extra(int i, uintptr_t *s, uintptr_t *e) { return bootmem_get(&memory, i + 1, s, e); }
@@ -175,7 +200,7 @@ void board_init(void) {
     if (com1_ok) driver_note("ns16550", "COM1 serial console 115200 8N1", DRV_CHAR);
     driver_note("pic-pit", "8259 PIC + 8254 PIT, 100 Hz tick", DRV_MISC);
     driver_note("ata-pio", "legacy ATA PIO disk (primary master)", DRV_BLOCK);
-    kprintf("board: x86_64 %s (PIC/PIT/COM1/ATA)\n", BOARD_NAME);
+    kprintf("board: %s %s (PIC/PIT/COM1/ATA)\n", ARCH_NAME, BOARD_NAME);
     /* LAPIC and CPU discovery run from kmain() via smp_init(), once, after init has started. */
 }
 void board_irq(struct trapframe *tf) {
