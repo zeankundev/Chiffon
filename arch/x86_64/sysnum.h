@@ -149,3 +149,5 @@
 #define SYS_epoll_create1 291
 #define SYS_epoll_ctl 233
 #define SYS_epoll_pwait 281
+#define SYS_setuid 105
+#define SYS_setgid 106

@@ -1400,6 +1400,7 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_getpid: return cur->tgid;
     case SYS_gettid: return cur->pid;
     case SYS_getppid: return cur->ppid;
+    case SYS_setuid: case SYS_setgid: return a0 == 0 ? 0 : -EPERM;
     case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid: return 0;
     case SYS_setpgid: {
         struct proc *p = a0 ? find_proc(a0) : cur;
