@@ -300,3 +300,14 @@ help:
 -include $(OBJ:.o=.d)
 
 .PHONY: all run run-gfx iso iso-image new-env new-device bootdir clean help FORCE
+
+# Desktop programs use the target musl toolchain and its shared X11 libraries.
+MUSL_CC ?= musl-gcc
+X11_SYSROOT ?=
+X11_FLAGS = $(if $(X11_SYSROOT),-I$(X11_SYSROOT)/usr/include -L$(X11_SYSROOT)/usr/lib -Wl$(comma)-rpath-link=$(X11_SYSROOT)/usr/lib)
+comma := ,
+.PHONY: xinput-bridge
+xinput-bridge: $(B)/userland/xinput-bridge
+$(B)/userland/xinput-bridge: userland/xinput-bridge.c include/uapi/chiffon_abi.h
+	@mkdir -p $(dir $@)
+	$(MUSL_CC) -O2 -Wall -Wextra -Iinclude $(X11_FLAGS) -o $@ $< -lXtst -lX11
