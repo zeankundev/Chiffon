@@ -211,6 +211,7 @@ struct signal_frame;
 struct proc {
     int pid, ppid, pgid, state, killed, exit_status, umask;
     int vfork_waiting;
+    uint64_t alarm_deadline, alarm_interval;
     int tgid;                /* thread group: the pid of the group leader (getpid) */
     int is_thread;           /* a clone(CLONE_THREAD) thread: not a child for wait4 */
     uintptr_t clear_child_tid;   /* CLONE_CHILD_CLEARTID / set_tid_address: zeroed and woken on exit */

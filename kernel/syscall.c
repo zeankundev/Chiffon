@@ -829,6 +829,45 @@ static long sys_syslog(int type, uintptr_t buf, int len) {
     }
 }
 
+struct timer_value { long sec, usec; };
+struct real_timer { struct timer_value interval, value; };
+
+static int timer_ticks(struct timer_value tv, uint64_t *out) {
+    if (tv.sec < 0 || tv.usec < 0 || tv.usec >= 1000000 ||
+        (uint64_t)tv.sec > (UINT64_MAX / 2) / HZ) return -EINVAL;
+    *out = (uint64_t)tv.sec * HZ + (tv.usec * HZ + 999999) / 1000000;
+    return 0;
+}
+
+static struct timer_value timer_remaining(uint64_t count) {
+    return (struct timer_value){count / HZ, (count % HZ) * (1000000 / HZ)};
+}
+
+static long real_itimer(unsigned which, uintptr_t newval, uintptr_t oldval, int set) {
+    if (which != 0) return -EINVAL;
+    struct proc *p = find_proc(cur->tgid);
+    if (!p) return -ESRCH;
+    uint64_t interval = 0, value = 0;
+    if (set && newval) {
+        if (!uok(newval, sizeof(struct real_timer))) return -EFAULT;
+        struct real_timer t = *(struct real_timer *)newval;
+        if (timer_ticks(t.interval, &interval) || timer_ticks(t.value, &value)) return -EINVAL;
+    }
+    if (!set || oldval) {
+        if (!uwok(oldval, sizeof(struct real_timer))) return -EFAULT;
+        uint64_t now = ticks;
+        *(struct real_timer *)oldval = (struct real_timer){
+            timer_remaining(p->alarm_interval),
+            timer_remaining(p->alarm_deadline > now ? p->alarm_deadline - now : 0)
+        };
+    }
+    if (set) {
+        p->alarm_deadline = value ? ticks + value : 0;
+        p->alarm_interval = value ? interval : 0;
+    }
+    return 0;
+}
+
 static long sys_settimeofday(uintptr_t tv, uintptr_t tz) {
     int64_t time[2];
     int32_t new_timezone[2];
@@ -1386,17 +1425,8 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
             if (a1 == 7) ((uint64_t *)a3)[0] = ((uint64_t *)a3)[1] = NOFILE;
         }
         return 0; }
-    case SYS_setitimer: {                 /* ITIMER_REAL only; expiry is not delivered yet */
-        if (a0 != 0) return -EINVAL;
-        if (a2 && !uwok(a2, 32)) return -EFAULT;
-        if (a2) memset((void*)a2, 0, 32);   /* previous timer: disarmed */
-        return 0;
-    }
-    case SYS_getitimer: {
-        if (!uwok(a1, 32)) return -EFAULT;
-        memset((void*)a1, 0, 32);
-        return 0;
-    }
+    case SYS_setitimer: return real_itimer(a0, a1, a2, 1);
+    case SYS_getitimer: return real_itimer(a0, 0, a1, 0);
     case SYS_getrandom: {
         if (a2 & ~3UL) return -EINVAL;
         if (!uwok(a0, a1)) return -EFAULT;

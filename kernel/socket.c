@@ -1341,6 +1341,15 @@ long sock_getsockopt(struct file *f, int level, int optname, uintptr_t optval, u
     struct socket *s = f->sock;
     if (!uok(optlen, 4) || !uwok(optlen, 4)) return -EFAULT;
     int cap = *(int *)optlen;
+    if (level == SOL_SOCKET && optname == 17) { /* SO_PEERCRED: caller identity in Chiffon */
+        struct { int pid; uint32_t uid, gid; } cred = { cur->tgid, 0, 0 };
+        if (cap < 0) return -EINVAL;
+        size_t n = (size_t)cap < sizeof cred ? (size_t)cap : sizeof cred;
+        if (!uwok(optval, n)) return -EFAULT;
+        memcpy((void *)optval, &cred, n);
+        *(int *)optlen = n;
+        return 0;
+    }
     if (cap < 4) return -EINVAL;
     if (!uwok(optval, 4)) return -EFAULT;
     int v = 0;

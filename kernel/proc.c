@@ -292,6 +292,13 @@ void timer_tick(int from_user) {
         ticks++;
         wakeup((void *)&ticks);
         futex_timeouts();
+        for (int i = 0; i < NPROC; i++) {
+            struct proc *p = &ptable[i];
+            if (!p->alarm_deadline || p->alarm_deadline > ticks ||
+                p->state == P_UNUSED || p->state == P_ZOMBIE) continue;
+            p->alarm_deadline = p->alarm_interval ? ticks + p->alarm_interval : 0;
+            proc_signal(p, 14);
+        }
     }
     console_poll();
     if (from_user && cur && cur->state == P_RUNNING) yield();
