@@ -4,6 +4,7 @@ ROOT=${1:?usage: build.sh ROOTFS ARCH CROSS REPO}
 ARCH=${2:-${ARCH:-x86_64}}
 REPO=${4:-$(dirname "$0")/../..}
 MUSL=${MUSL:-/usr/local/musl}
+MUSL_LIBC=${MUSL_LIBC:-}
 OPENRC_STAGE=${OPENRC_STAGE:?set OPENRC_STAGE=\$HOME/openrc-stage}
 
 # ---- Alpine package settings ---------------------------------------------
@@ -13,6 +14,8 @@ ALPINE_MIRROR=${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
 CHIFFON_PACKAGES=${CHIFFON_PACKAGES:-"fastfetch python3 bash curl nano htop"}
 WORK=${WORK:-$(mktemp -d)}
 CHIFFON_CODENAME=${CHIFFON_CODENAME:-}   # optional build-time fallback
+X11_STAGE=${X11_STAGE:-$HOME/milkos2-userland/x11/stage}
+CHIFFON_X11=${CHIFFON_X11:-0}
 
 . "$REPO/tools/rootfs-https.sh"
 
@@ -134,7 +137,23 @@ case $ARCH in
     x86_64)  LD=ld-musl-x86_64.so.1 ;;
     aarch64) LD=ld-musl-aarch64.so.1 ;;
 esac
-cp "$MUSL/lib/libc.so" "$ROOT/lib/$LD"
+if [ -z "$MUSL_LIBC" ]; then
+    for candidate in \
+        "$MUSL/lib/libc.so" \
+        "/usr/lib/${ARCH}-linux-musl/libc.so" \
+        "/usr/${ARCH}-linux-musl/lib/libc.so" \
+        "/usr/local/${ARCH}-linux-musl/lib/libc.so"; do
+        if [ -f "$candidate" ]; then
+            MUSL_LIBC=$candidate
+            break
+        fi
+    done
+fi
+[ -n "$MUSL_LIBC" ] && [ -f "$MUSL_LIBC" ] || {
+    echo "build.sh: musl libc not found; set MUSL_LIBC=/path/to/libc.so" >&2
+    exit 1
+}
+cp "$MUSL_LIBC" "$ROOT/lib/$LD"
 ln -sf "$LD" "$ROOT/lib/libc.so"
 
 # ---- /etc basics ---------------------------------------------------------
@@ -385,6 +404,60 @@ enable sysinit chiffon-release
 enable boot    localmount
 enable boot    networking
 mkdir -p "$ROOT/etc/runlevels/default"
+
+# Optional X11 payload. Set CHIFFON_X11=1 after the external X11 stage is
+# complete. This copies build output into the image without modifying it.
+if [ "${CHIFFON_X11:-0}" = 1 ]; then
+    [ "$ARCH" = x86_64 ] || { echo "build.sh: current X11 stage supports x86_64 only (got $ARCH)" >&2; exit 1; }
+    [ -x "$X11_STAGE/usr/bin/Xorg" ] || { echo "build.sh: Xorg missing from $X11_STAGE/usr/bin; finish the userland X11 build first" >&2; exit 1; }
+    for f in twm xterm xclock xdpyinfo xkbcomp; do
+        [ -x "$X11_STAGE/usr/bin/$f" ] || { echo "build.sh: missing X11 client $X11_STAGE/usr/bin/$f" >&2; exit 1; }
+    done
+    for f in libfbdevhw.so libshadow.so drivers/fbdev_drv.so; do
+        [ -f "$X11_STAGE/usr/lib/xorg/modules/$f" ] || { echo "build.sh: missing Xorg module $X11_STAGE/usr/lib/xorg/modules/$f" >&2; exit 1; }
+    done
+    BRIDGE=${XINPUT_BRIDGE:-$REPO/build/milkos2/x86_64-qemu/userland/xinput-bridge}
+    if [ -z "${XINPUT_BRIDGE:-}" ]; then
+        echo "build.sh: building xinput-bridge with the staged X11 libraries" >&2
+        make -C "$REPO" ENV=milkos2 ARCH=x86_64 X11_SYSROOT="$X11_STAGE" xinput-bridge
+    fi
+    [ -x "$BRIDGE" ] || { echo "build.sh: xinput-bridge was not produced at $BRIDGE" >&2; exit 1; }
+    python3 "$REPO/tools/x11/stage.py" "$ROOT" "$X11_STAGE" "$BRIDGE"
+    cat > "$ROOT/usr/bin/startx" <<'EOS'
+#!/bin/sh
+set -eu
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin DISPLAY=${DISPLAY:-:0}
+export LD_LIBRARY_PATH=/lib:/usr/lib XKB_CONFIG_ROOT=/usr/share/X11/xkb
+umask 077
+Xorg "$DISPLAY" vt1 -keeptty -novtswitch -nolisten tcp -extension MIT-SHM >/tmp/Xorg.log 2>&1 &
+XPID=$!
+BPID= WPID= CPID= TPID=
+cleanup() {
+    for pid in "$TPID" "$CPID" "$WPID" "$XPID" "$BPID"; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    done
+    [ -n "$BPID" ] && wait "$BPID" 2>/dev/null || true
+    # The bridge restores tty direct-key mode when it handles TERM.
+    for pid in "$TPID" "$CPID" "$WPID" "$XPID"; do
+        [ -n "$pid" ] && wait "$pid" 2>/dev/null || true
+    done
+}
+trap cleanup EXIT HUP INT TERM
+tries=0
+until xdpyinfo >/dev/null 2>&1; do
+    kill -0 "$XPID" 2>/dev/null || { cat /tmp/Xorg.log; exit 1; }
+    tries=$((tries + 1))
+    [ "$tries" -lt 20 ] || { cat /tmp/Xorg.log; exit 1; }
+    sleep 1
+done
+xinput-bridge >/tmp/xinput-bridge.log 2>&1 & BPID=$!
+twm >/tmp/twm.log 2>&1 & WPID=$!
+xclock -geometry 100x100+300+20 >/tmp/xclock.log 2>&1 & CPID=$!
+xterm -title "MilkOS 2 on Chiffon" -geometry 80x24+40+140 & TPID=$!
+wait "$TPID"
+EOS
+    chmod 755 "$ROOT/usr/bin/startx"
+fi
 
 rm -rf "$WORK"
 echo "build.sh: rootfs ready ($ARCH). Packages: $CHIFFON_PACKAGES"

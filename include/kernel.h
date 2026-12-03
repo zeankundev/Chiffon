@@ -94,6 +94,7 @@ typedef long off_t;
 #define O_PATH 0x200000
 #define O_CLOEXEC 0x80000
 #define O_APPEND  0x400
+#define O_NOCTTY 0x100
 #define O_NONBLOCK 0x800
 
 #define PATH_MAX 256
@@ -209,7 +210,7 @@ struct signal_frame;
 #define SA_RESETHAND 0x80000000UL
 
 struct proc {
-    int pid, ppid, pgid, state, killed, exit_status, umask;
+    int pid, ppid, pgid, sid, state, killed, exit_status, umask;
     int vfork_waiting;
     uint64_t alarm_deadline, alarm_interval;
     int tgid;                /* thread group: the pid of the group leader (getpid) */
@@ -229,7 +230,8 @@ struct proc {
     struct filetab *ft;      /* open files, shared by the threads of a group */
     char cwd[PATH_MAX];
     struct signal_action sigactions[65];
-    uint64_t sigmask, sigpending;
+    uint64_t sigmask, sigpending, suspend_saved_mask;
+    int sigsuspended;
     struct signal_frame *sigframe;
     unsigned sigdepth;
     struct arch_uctx uctx;

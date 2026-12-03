@@ -13,6 +13,7 @@
 #define SYS_munmap 11
 #define SYS_brk 12
 #define SYS_rt_sigaction 13
+#define SYS_rt_sigsuspend 130
 #define SYS_rt_sigprocmask 14
 #define SYS_rt_sigreturn 15
 #define SYS_ioctl 16
@@ -73,6 +74,7 @@
 #define SYS_setpgid 109
 #define SYS_getppid 110
 #define SYS_getpgrp 111
+#define SYS_getsid 124
 #define SYS_setsid 112
 #define SYS_getpgid 121
 #define SYS_setfsuid 122
@@ -86,6 +88,7 @@
 #define SYS_getdents64 217
 #define SYS_set_tid_address 218
 #define SYS_clock_gettime 228
+#define SYS_clock_getres 229
 #define SYS_clock_nanosleep 230
 #define SYS_exit_group 231
 #define SYS_tgkill 234
@@ -131,8 +134,8 @@
 #define SYS_truncate 76
 #define SYS_ftruncate 77
 #define SYS_link 86
-#define SYS_fchown 92
-#define SYS_chown 93
+#define SYS_fchown 93
+#define SYS_chown 92
 #define SYS_lchown 94
 #define SYS_getgroups 115
 #define SYS_setgroups 116
@@ -149,5 +152,7 @@
 #define SYS_epoll_create1 291
 #define SYS_epoll_ctl 233
 #define SYS_epoll_pwait 281
+#define SYS_setresuid 117
+#define SYS_setresgid 119
 #define SYS_setuid 105
 #define SYS_setgid 106

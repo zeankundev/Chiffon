@@ -51,6 +51,7 @@
 #define SYS_getitimer 102
 #define SYS_setitimer 103
 #define SYS_clock_gettime 113
+#define SYS_clock_getres 114
 #define SYS_clock_nanosleep 115
 #define SYS_syslog 116
 #define SYS_sched_getaffinity 123
@@ -60,11 +61,13 @@
 #define SYS_tgkill 131
 #define SYS_sigaltstack 132
 #define SYS_rt_sigaction 134
+#define SYS_rt_sigsuspend 133
 #define SYS_rt_sigprocmask 135
 #define SYS_rt_sigreturn 139
 #define SYS_reboot 142
 #define SYS_setpgid 154
 #define SYS_getpgid 155
+#define SYS_getsid 156
 #define SYS_setsid 157
 #define SYS_getgroups 158
 #define SYS_setgroups 159
@@ -120,5 +123,7 @@
 #define SYS_epoll_create1 20
 #define SYS_epoll_ctl 21
 #define SYS_epoll_pwait 22
+#define SYS_setresuid 147
+#define SYS_setresgid 149
 #define SYS_setuid 146
 #define SYS_setgid 144

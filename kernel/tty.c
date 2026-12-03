@@ -390,6 +390,11 @@ int pty_open(struct file *f) {
             struct pty *p = pairs[m - NTTY];
             if (!p || !p->master || p->locked) return -EIO;
             f->pty_minor = m;
+            if (!(f->flags & O_NOCTTY) && !cur->ctty && cur->sid == cur->pid && !p->tty.leader) {
+                cur->ctty = m + 1;
+                p->tty.leader = cur->pid;
+                p->tty.foreground = cur->pgid;
+            }
             p->slaves++;
             p->slave_closed = 0;
         }

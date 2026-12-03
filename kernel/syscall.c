@@ -763,6 +763,21 @@ static long sys_sigaction(int sig, uintptr_t act, uintptr_t oact, size_t mask_si
     return 0;
 }
 
+static int supported_id(uint32_t id) {
+    return id == 0 || id == (uint32_t)-1;
+}
+
+static long sys_sigsuspend(uintptr_t set, size_t size) {
+    if (size != sizeof cur->sigmask) return -EINVAL;
+    if (!uok(set, size)) return -EFAULT;
+    cur->suspend_saved_mask = cur->sigmask;
+    cur->sigsuspended = 1;
+    memcpy(&cur->sigmask, (const void *)set, size);
+    cur->sigmask &= ~SIG_UNMASKABLE;
+    while (!proc_signal_pending()) sleep_on((void *)&ticks);
+    return -EINTR;
+}
+
 static long sys_sigprocmask(int how, uintptr_t set, uintptr_t old, size_t size) {
     uint64_t mask, previous = cur->sigmask;
     if (size != sizeof mask) return -EINVAL;
@@ -899,6 +914,15 @@ static long sys_clock_gettime(long clockid, uintptr_t u) {
     uint64_t us = clockid == 0 ? clock_realtime_us() : ticks * (1000000UL / HZ);
     uint64_t ts[2] = { us / 1000000, (us % 1000000) * 1000 };
     memcpy((void *)u, ts, sizeof ts);
+    return 0;
+}
+static long sys_clock_getres(long clockid, uintptr_t u) {
+    if (clockid != 0 && clockid != 1 && clockid != 5 && clockid != 6) return -EINVAL;
+    if (u) {
+        const int64_t resolution[2] = { 0, 1000000000L / HZ };
+        if (!uwok(u, sizeof resolution)) return -EFAULT;
+        memcpy((void *)u, resolution, sizeof resolution);
+    }
     return 0;
 }
 static long sys_nanosleep(long clockid, long flags, uintptr_t req, uintptr_t rem) {
@@ -1395,11 +1419,15 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_tkill: return proc_kill_tid(0, a0, a1);
     case SYS_tgkill: return (int)a0 > 0 ? proc_kill_tid(a0, a1, a2) : -EINVAL;
     case SYS_rt_sigaction: return sys_sigaction(a0, a1, a2, a3);
+    case SYS_rt_sigsuspend: return sys_sigsuspend(a0, a1);
     case SYS_rt_sigprocmask: return sys_sigprocmask(a0, a1, a2, a3);
     case SYS_sigaltstack: return 0;
     case SYS_getpid: return cur->tgid;
     case SYS_gettid: return cur->pid;
     case SYS_getppid: return cur->ppid;
+    case SYS_setresuid: case SYS_setresgid:
+        /* Chiffon's real, effective and saved IDs are all zero. */
+        return (supported_id(a0) && supported_id(a1) && supported_id(a2)) ? 0 : -EPERM;
     case SYS_setuid: case SYS_setgid: return a0 == 0 ? 0 : -EPERM;
     case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid: return 0;
     case SYS_setpgid: {
@@ -1412,7 +1440,8 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_getpgid: { struct proc *p = a0 ? find_proc(a0) : cur; return p ? p->pgid : -ESRCH; }
     case SYS_setfsuid: return sys_setfsuid((uint32_t)a0);
     case SYS_setfsgid: return sys_setfsgid((uint32_t)a0);
-    case SYS_setsid: cur->pgid = cur->pid; cur->ctty = 0; return cur->pid;
+    case SYS_getsid: { struct proc *p = a0 ? find_proc(a0) : cur; return p ? p->sid : -ESRCH; }
+    case SYS_setsid: cur->sid = cur->pgid = cur->pid; cur->ctty = 0; return cur->pid;
     case SYS_sched_yield: yield(); return 0;
     case SYS_sched_getaffinity: return sys_sched_getaffinity(a0, a1, a2);
     case SYS_set_tid_address: cur->clear_child_tid = a0; return cur->pid;
@@ -1421,6 +1450,7 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_sethostname: return sys_sethostname(a0, a1);
     case SYS_syslog: return sys_syslog(a0, a1, a2);
     case SYS_settimeofday: return sys_settimeofday(a0, a1);
+    case SYS_clock_getres: return sys_clock_getres(a0, a1);
     case SYS_clock_gettime: return sys_clock_gettime(a0, a1);
     case SYS_gettimeofday: {
         uint64_t us = clock_realtime_us();

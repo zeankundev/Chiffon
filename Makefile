@@ -217,6 +217,14 @@ $(B)/busybox-inputs.stamp: FORCE
 	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
 $(B)/rootfs.stamp: tools/rootfs-https.sh $(B)/busybox-inputs.stamp $(wildcard $(BUSYBOX) $(OPENSSL_BIN) $(CA_CERTS))
 endif
+ifeq ($(ENV),milkos2)
+ifeq ($(CHIFFON_X11),1)
+$(B)/rootfs.stamp: tools/x11/stage.py tools/x11/fbdev.conf userland/xinput-bridge.c
+ifeq ($(wildcard $(B)/rootfs/usr/bin/startx),)
+$(B)/rootfs.stamp: FORCE
+endif
+endif
+endif
 ifeq ($(ENV),busybox)
 $(B)/rootfs.stamp: tools/populate-busybox.sh
 endif
@@ -305,9 +313,13 @@ help:
 MUSL_CC ?= musl-gcc
 X11_SYSROOT ?=
 X11_FLAGS = $(if $(X11_SYSROOT),-I$(X11_SYSROOT)/usr/include -L$(X11_SYSROOT)/usr/lib -Wl$(comma)-rpath-link=$(X11_SYSROOT)/usr/lib)
+ifeq ($(ENV),milkos2)
+  X11_BRIDGE_OUT ?= build/milkos2/x86_64-qemu/userland/xinput-bridge
+endif
 comma := ,
 .PHONY: xinput-bridge
 xinput-bridge: $(B)/userland/xinput-bridge
+	@if [ -n "$(X11_BRIDGE_OUT)" ] && [ "$(abspath $<)" != "$(abspath $(X11_BRIDGE_OUT))" ]; then mkdir -p $(dir $(X11_BRIDGE_OUT)); cp $< $(X11_BRIDGE_OUT); fi
 $(B)/userland/xinput-bridge: userland/xinput-bridge.c include/uapi/chiffon_abi.h
 	@mkdir -p $(dir $@)
 	$(MUSL_CC) -O2 -Wall -Wextra -Iinclude $(X11_FLAGS) -o $@ $< -lXtst -lX11

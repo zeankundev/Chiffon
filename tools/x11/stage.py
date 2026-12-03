@@ -1,4 +1,4 @@
-"""Add the desktop to a staging copy of a milkos2 rootfs using Alpine target packages."""
+"""Install the X11 desktop payload into a milkos2 rootfs from the target stage."""
 import argparse
 import re
 import shutil
@@ -6,6 +6,22 @@ import subprocess
 from pathlib import Path
 
 def stage(root, packages, bridge):
+    root, packages, bridge = root.resolve(), packages.resolve(), bridge.resolve()
+    if root == packages or packages in root.parents or root in packages.parents:
+        raise SystemExit("the rootfs destination must not be inside the X11 package stage")
+    xorg = packages / "usr/bin/Xorg"
+    if not xorg.is_file():
+        raise SystemExit(f"Xorg is missing from {packages}; finish x11-build.sh first")
+    for name in ("twm", "xclock", "xterm", "xdpyinfo", "xkbcomp"):
+        if not (packages / "usr/bin" / name).is_file():
+            raise SystemExit(f"{name} is missing from {packages}/usr/bin; finish x11-build.sh first")
+    for name in ("libfbdevhw.so", "libshadow.so", "drivers/fbdev_drv.so"):
+        if not (packages / "usr/lib/xorg/modules" / name).is_file():
+            raise SystemExit(f"Xorg module {name} is missing from {packages}; finish x11-build.sh first")
+    if not bridge.is_file():
+        raise SystemExit(f"xinput bridge is missing: {bridge}; build the xinput-bridge target first")
+    root.mkdir(parents=True, exist_ok=True)
+
     def copy(source, path):
         target = root / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -29,33 +45,60 @@ def stage(root, packages, bridge):
             else:
                 raise RuntimeError(f"missing {name} needed by {source}")
 
-    for name in ("twm", "xclock", "xterm", "dmenu", "xdotool", "xev", "xdpyinfo", "xkbcomp"):
+    for name in ("twm", "xclock", "xterm", "xdpyinfo", "xkbcomp"):
         path = Path("usr/bin") / name
         binary(packages / path, path)
-    binary(packages / "usr/libexec/Xorg", Path("usr/bin/Xorg"))
+    binary(xorg, Path("usr/bin/Xorg"))
     binary(bridge, Path("usr/bin/xinput-bridge"))
     modules = Path("usr/lib/xorg/modules")
     for name in ("libfbdevhw.so", "libshadow.so", "drivers/fbdev_drv.so"):
         binary(packages / modules / name, modules / name)
-    for name in ("xkb", "twm", "app-defaults"):
+    for name in ("xkb", "twm", "app-defaults", "locale"):
         path = Path("usr/share/X11") / name
-        shutil.copytree(packages / path, root / path, dirs_exist_ok=True, symlinks=True)
-    fonts = Path("usr/share/fonts/misc")
-    for name in ("6x13.pcf.gz", "9x15.pcf.gz", "cursor.pcf.gz", "fonts.alias"):
-        copy(packages / fonts / name, fonts / name)
-    subprocess.run(["mkfontdir", root / fonts], check=True)
-    # Xorg queries the framebuffer subsystem before its legacy fbdev probe.
-    # The guest exposes a fixed framebuffer through its platform device interface.
-    (root / "sys/bus/platform").mkdir(parents=True, exist_ok=True)
-    device = root / "sys/class/graphics/fb0/device"
+        source = packages / path
+        if source.exists():
+            shutil.copytree(source, root / path, dirs_exist_ok=True, symlinks=True)
+    fonts = Path("usr/share/fonts/X11/misc")
+    for name in ("6x13.pcf.gz", "6x13-ISO8859-1.pcf.gz", "9x15.pcf.gz", "cursor.pcf.gz", "fonts.alias"):
+        source = packages / fonts / name
+        if source.is_file():
+            copy(source, fonts / name)
+    if not any((root / fonts).glob("*.pcf.gz")):
+        raise SystemExit(f"X11 misc fonts are missing from {packages / fonts}")
+    if not (root / fonts / "fonts.alias").exists():
+        (root / fonts / "fonts.alias").write_text(
+            "fixed -misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso10646-1\n")
+    subprocess.run(["mkfontdir", str(root / fonts)], check=True)
+    # fbdevhw reads the class entry itself to identify a platform framebuffer.
+    graphics = root / "sys/class/graphics"
+    graphics.mkdir(parents=True, exist_ok=True)
+    device = root / "sys/devices/platform/framebuffer/graphics/fb0"
     device.mkdir(parents=True, exist_ok=True)
-    if not (device / "subsystem").is_symlink():
-        (device / "subsystem").symlink_to("/sys/bus/platform")
+    entry = graphics / "fb0"
+    if not entry.is_symlink():
+        entry.symlink_to("../../devices/platform/framebuffer/graphics/fb0")
     here = Path(__file__).resolve().parent
     copy(here / "fbdev.conf", "etc/X11/xorg.conf")
     for path in ("tmp/.X11-unix", "var/lib/xkb", "var/log", "root"):
         (root / path).mkdir(parents=True, exist_ok=True)
     (root / "tmp/.X11-unix").chmod(0o1777)
+    # Older milkOS stages built Xorg with pkg-config's sysroot in its XKB
+    # paths. Expose just the compiler and keymap tree at that guest prefix.
+    # New builds use -Dxkb_{bin_dir,dir,output_dir} pointing into /usr and /var.
+    if str(packages / "usr/bin").encode() + b"\0" in xorg.read_bytes():
+        prefix = root / packages.relative_to("/") / "usr"
+        for path in ("bin/xkbcomp", "share/X11/xkb"):
+            link = prefix / path
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if not link.is_symlink():
+                link.symlink_to("/usr/" + path)
+    (root / "usr/share/X11/xkb/compiled").mkdir(exist_ok=True)
+    # Xorg resolves these through its configured module/font paths.
+    (root / "usr/libexec").mkdir(parents=True, exist_ok=True)
+    link = root / "usr/libexec/Xorg"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to("/usr/bin/Xorg")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

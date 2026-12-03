@@ -420,7 +420,8 @@ void proc_user_return(struct trapframe *tf) {
         frame->saved = *tf;
         frame->uctx = p->uctx;
         arch_uctx_save(&frame->uctx);
-        frame->mask = p->sigmask;
+        frame->mask = p->sigsuspended ? p->suspend_saved_mask : p->sigmask;
+        p->sigsuspended = 0;
         p->sigframe = frame;
         p->sigdepth++;
         p->sigmask |= action.mask;
@@ -522,7 +523,7 @@ static int fork_child(struct trapframe *tf, uintptr_t stack, int vfork) {
     c->sigmask = cur->sigmask;
     memcpy(c->name, cur->name, sizeof c->name);
     c->umask = cur->umask; c->pgid = cur->pgid; c->ppid = cur->pid;
-    c->ctty = cur->ctty;
+    c->sid = cur->sid; c->ctty = cur->ctty;
     c->driver_bootstrap = cur->is_driver_loader;
     arch_uctx_save(&cur->uctx);
     c->uctx = cur->uctx;
@@ -954,7 +955,7 @@ static int spawn_process(const char *path, char **argv, char **envp, const char 
     memset(p->mm, 0, sizeof *p->mm); p->mm->refs = 1;
     p->mm->root = arch_aspace_new();
     if (!p->mm->root) { mm_put(p->mm); p->mm = 0; p->state = P_UNUSED; return -ENOMEM; }
-    p->pgid = p->pid;
+    p->sid = p->pgid = p->pid;
     p->ft = fdtab_new();
     if (!p->ft) { mm_put(p->mm); p->mm = 0; p->state = P_UNUSED; return -ENOMEM; }
     for (int i = 0; i < 3; i++) {
