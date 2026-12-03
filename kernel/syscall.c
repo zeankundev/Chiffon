@@ -12,6 +12,24 @@ static void group_quiesce(void);
 #define AT_SYMLINK_FOLLOW 0x400
 #define STATX_SIZE 256
 
+/* ---- membarrier ---- */
+#define MEMBARRIER_CMD_QUERY                 0
+#define MEMBARRIER_CMD_GLOBAL                (1 << 0)
+#define MEMBARRIER_CMD_SHARED                MEMBARRIER_CMD_GLOBAL
+#define MEMBARRIER_CMD_PRIVATE_EXPEDITED     (1 << 3)
+
+/* ---- prctl ---- */
+#define PR_SET_PDEATHSIG    1
+#define PR_GET_PDEATHSIG    2
+#define PR_GET_DUMPABLE     3
+#define PR_SET_DUMPABLE     4
+#define PR_SET_NAME        15
+#define PR_GET_NAME        16
+#define PR_GET_TIMERSLACK  29
+#define PR_SET_TIMERSLACK  30
+#define PR_SET_NO_NEW_PRIVS 38
+#define PR_GET_NO_NEW_PRIVS 39
+
 static uint64_t realtime_us = 1700000000ULL * 1000000;  /* fallback without a usable RTC */
 static uint64_t realtime_ticks;
 static int32_t timezone[2];
@@ -1310,6 +1328,71 @@ static long sys_setfsgid(uint32_t gid) {
     uint32_t old_fsgid = cur->fsgid;
     cur->fsgid = gid;
     return (long)old_fsgid;
+}
+
+static long sys_membarrier(int cmd, unsigned int flags, int cpu_id) {
+    if (flags) return -EINVAL;
+    switch (cmd) {
+    case MEMBARRIER_CMD_QUERY:
+        return MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_PRIVATE_EXPEDITED;
+    case MEMBARRIER_CMD_GLOBAL:
+    case MEMBARRIER_CMD_PRIVATE_EXPEDITED:
+        /* Issue a full memory barrier / instruction sync */
+        __asm__ __volatile__("mfence" ::: "memory");
+        return 0;
+    default:
+        return -EINVAL;
+    }
+}
+
+static long sys_prctl(int option, unsigned long arg2, unsigned long arg3, unsigned long arg4, unsigned long arg5) {
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    switch (option) {
+    case PR_SET_PDEATHSIG:
+        if (arg2 > 64) return -EINVAL;
+        cur->pdeathsig = (int)arg2;
+        return 0;
+    case PR_GET_PDEATHSIG:
+        if (!uwok(arg2, sizeof(int))) return -EFAULT;
+        *(int *)arg2 = cur->pdeathsig;
+        return 0;
+    case PR_SET_DUMPABLE:
+        if (arg2 > 1) return -EINVAL;
+        cur->dumpable = (int)arg2;
+        return 0;
+    case PR_GET_DUMPABLE:
+        return cur->dumpable ? 1 : 0;
+    case PR_SET_NAME: {
+        char name[16];
+        if (!uok(arg2, 16)) return -EFAULT;
+        for (int i = 0; i < 16; i++) {
+            name[i] = *(char *)(arg2 + i);
+            if (!name[i]) break;
+        }
+        name[15] = 0;
+        strlcpy(cur->name, name, sizeof(cur->name));
+        return 0;
+    }
+    case PR_GET_NAME:
+        if (!uwok(arg2, 16)) return -EFAULT;
+        strlcpy((char *)arg2, cur->name[0] ? cur->name : "chiffon", 16);
+        return 0;
+    case PR_SET_TIMERSLACK:
+        cur->timer_slack = arg2 ? arg2 : 50000;
+        return 0;
+    case PR_GET_TIMERSLACK:
+        return cur->timer_slack ? cur->timer_slack : 50000;
+    case PR_SET_NO_NEW_PRIVS:
+        if (arg2 != 1) return -EINVAL;
+        cur->no_new_privs = 1;
+        return 0;
+    case PR_GET_NO_NEW_PRIVS:
+        return cur->no_new_privs ? 1 : 0;
+    default:
+        return -EINVAL;
+    }
 }
 
 /* ---- dispatcher ---- */

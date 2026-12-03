@@ -247,6 +247,10 @@ struct proc {
     struct proc_cap caps[MAX_PROC_CAPS];
     uint32_t fsuid;
     uint32_t fsgid;
+    int pdeathsig;          /* Parent death signal */
+    int dumpable;           /* Core dump / ptrace security flag */
+    int no_new_privs;       /* No new privileges flag */
+    uint64_t timer_slack;   /* Timer slack in nanoseconds/microseconds */
 };
 extern struct proc ptable[NPROC];
 extern volatile uint64_t ticks;

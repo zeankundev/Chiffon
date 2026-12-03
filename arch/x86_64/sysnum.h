@@ -81,6 +81,7 @@
 #define SYS_setfsgid 123
 #define SYS_sigaltstack 131
 #define SYS_mknod 133
+#define SYS_prctl 157
 #define SYS_arch_prctl 158
 #define SYS_reboot 169
 #define SYS_gettid 186
@@ -112,6 +113,7 @@
 #define SYS_setitimer 38
 #define SYS_getitimer 36
 #define SYS_rseq 334
+#define SYS_membarrier 324
 
 #define SYS_socket 41
 #define SYS_connect 42
