@@ -1485,6 +1485,8 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_getgroups: return sys_getgroups(a0, a1);
     case SYS_setgroups: return sys_setgroups(a0, a1);
 	case SYS_statx: return statx_path(a0, a1, a2, a3);
+    case SYS_membarrier: return sys_membarrier(a0, a1, a2);
+    case SYS_prctl: return sys_prctl(a0, a1, a2, a3, a4);
 
     case SYS_clone: return sys_clone(tf, a0, a1, a2, CLONE_TLS_ARG(a3, a4), CLONE_CTID_ARG(a3, a4));
     case SYS_futex: return sys_futex(a0, a1, a2, a3);

@@ -36,6 +36,10 @@ int main(void) {
         fputs("xinput-bridge: XTEST display unavailable\n", stderr);
         return 1;
     }
+    /* Window managers can grab the server while waiting for a button release.
+     * Input injection must remain runnable during that grab to avoid deadlock. */
+    XTestGrabControl(display, True);
+    XSync(display, False);
     int input = open("/dev/input/event0", O_RDONLY);
     tty = open("/dev/tty0", O_RDWR | O_NOCTTY);
     struct sigaction action = { .sa_handler = stop };
