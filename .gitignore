@@ -9,3 +9,5 @@ env/doomlocal
 env/wldemo
 .vs
 .vscode
+
+/milkos2-build/
