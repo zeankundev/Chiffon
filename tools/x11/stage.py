@@ -58,6 +58,16 @@ def stage(root, packages, bridge):
         source = packages / path
         if source.exists():
             shutil.copytree(source, root / path, dirs_exist_ok=True, symlinks=True)
+    # twm grabs the server for outline moves even with NoGrabServer set.
+    # Keep moves live so the XTEST input bridge can deliver the release.
+    twmrc = root / "usr/share/X11/twm/system.twmrc"
+    if not twmrc.is_file():
+        raise SystemExit(f"twm system configuration is missing from {packages}")
+    config = twmrc.read_text()
+    # The upstream Helvetica fonts are not in the staged font set.
+    config = re.sub(r'^(TitleFont|ResizeFont|MenuFont|IconFont|IconManagerFont)\s+"[^"]*"',
+                    r'\1 "fixed"', config, flags=re.MULTILINE)
+    twmrc.write_text("NoGrabServer\nOpaqueMove\n" + config)
     fonts = Path("usr/share/fonts/X11/misc")
     for name in ("6x13.pcf.gz", "6x13-ISO8859-1.pcf.gz", "9x15.pcf.gz", "cursor.pcf.gz", "fonts.alias"):
         source = packages / fonts / name

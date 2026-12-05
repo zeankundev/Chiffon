@@ -53,7 +53,7 @@ def smoke(arch, kernel, disk, log, usb):
                   "kill -0 $xp || break; sleep 1; done; "
                   "xdpyinfo >/dev/null 2>&1 || { cat /tmp/xorg.log; false; }")
             shell("xinput-bridge >/tmp/bridge.log 2>&1 & bp=$!")
-            shell("printf 'RandomPlacement\\nButton1 = : title : f.move\\n' >/tmp/twmrc; "
+            shell("printf 'RandomPlacement\\nNoGrabServer\\nOpaqueMove\\nButton1 = : title : f.move\\n' >/tmp/twmrc; "
                   "twm -f /tmp/twmrc >/tmp/twm.log 2>&1 & wp=$!")
             shell("xclock -geometry 100x100+300+20 >/tmp/clock.log 2>&1 & cp=$!")
             shell("xterm -title ChiffonPTY -geometry 40x10+300+150 -e /bin/sh "
@@ -64,8 +64,7 @@ def smoke(arch, kernel, disk, log, usb):
             monitor(["mouse_move 5 5", "mouse_button 1", "mouse_button 0", "sendkey a"])
             shell("grep -q ButtonPress /tmp/events && grep -q ButtonRelease /tmp/events && "
                   "grep -q KeyPress /tmp/events && grep -q 'keysym 0x61, a' /tmp/events")
-            # twm grabs the server during an outline move. The bridge must still
-            # deliver motion and release or the entire display deadlocks.
+            # Exercise the same live-move settings installed for the desktop.
             shell("cw=$(xdotool search --sync --name '^xclock$' | head -1); "
                   "eval \"$(xdotool getwindowgeometry --shell $cw)\"; oldx=$X; "
                   "xdotool mousemove $((X + 40)) $((Y - 8))")

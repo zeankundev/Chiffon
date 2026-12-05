@@ -5,7 +5,9 @@
 # downloads source code, and can take substantial disk space and time.
 # Outputs are kept in ./milkos2-build; rerun to retry a failed build.
 # Optional: WORKSPACE=/absolute/path JOBS=4 ./build-milkos2-userland.sh
-# Sources are pinned below. Alpine package versions and the CA bundle are
+# External sources are pinned below. When this script is in a Chiffon source
+# tree, that tree (including saved local edits) is used instead of a clone.
+# Alpine package versions and the CA bundle are
 # resolved by the Chiffon build at build time and can change over time.
 set -Eeuo pipefail
 umask 022
@@ -17,6 +19,15 @@ command -v apt-get >/dev/null || { echo 'This builder requires Debian or Ubuntu 
 WORKSPACE=${WORKSPACE:-$PWD/milkos2-build}
 mkdir -p "$WORKSPACE"
 WORKSPACE=$(cd "$WORKSPACE" && pwd -P)
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [ -f "$SCRIPT_DIR/Makefile" ] && [ -f "$SCRIPT_DIR/kernel/proc.c" ] &&
+   [ -f "$SCRIPT_DIR/tools/chiffon-busybox-config.sh" ]; then
+    CHIFFON_DIR=$SCRIPT_DIR
+    CHIFFON_LOCAL=1
+else
+    CHIFFON_DIR=$WORKSPACE/src/chiffon
+    CHIFFON_LOCAL=0
+fi
 JOBS=${JOBS:-$(nproc)}
 [[ $JOBS =~ ^[1-9][0-9]*$ ]] || { echo 'JOBS must be a positive integer.' >&2; exit 1; }
 mkdir -p "$WORKSPACE"/{src,out,log,stamps}
@@ -53,7 +64,11 @@ checkout musl https://github.com/kraj/musl.git 77eea77896d23fe8fb8455c5057d34926
 checkout busybox https://github.com/mirror/busybox.git 371fe9f71d445d18be28c82a2a6d82115c8af19d
 checkout openssl https://github.com/openssl/openssl.git 94e500bb994bd5110ce01254bbd35fd023d16f22
 checkout openrc https://github.com/OpenRC/openrc.git c9831d29ac1796375192ee4b9dddcc3c09ef1e44
-checkout chiffon https://github.com/zeankundev/Chiffon.git e683d81907ce60ff57eee83eabfdcb7816d31005
+if [ "$CHIFFON_LOCAL" = 0 ]; then
+    checkout chiffon https://github.com/zeankundev/Chiffon.git e683d81907ce60ff57eee83eabfdcb7816d31005
+else
+    echo "Using local Chiffon source: $CHIFFON_DIR"
+fi
 
 build_musl() {
     cd "$WORKSPACE/src/musl"
@@ -64,7 +79,7 @@ build_musl() {
 build_busybox() {
     cd "$WORKSPACE/src/busybox"
     # Use Chiffon's configuration: static, OpenSSL wget, hostname verification.
-    sh "$WORKSPACE/src/chiffon/tools/chiffon-busybox-config.sh"
+    sh "$CHIFFON_DIR/tools/chiffon-busybox-config.sh"
     make -j"$JOBS" CC=musl-gcc
     install -m 755 busybox "$WORKSPACE/out/busybox"
 }
@@ -307,7 +322,7 @@ for f in usr/bin/Xorg usr/bin/twm usr/bin/xterm usr/bin/xclock usr/lib/xorg/modu
     [ -e "$WORKSPACE/x11/stage/$f" ] || { echo "X11 stage is missing $f" >&2; exit 1; }
 done
 printf '\nBuilding Chiffon milkOS 2 image...\n'
-cd "$WORKSPACE/src/chiffon"
+cd "$CHIFFON_DIR"
 make -j"$JOBS" ENV=milkos2 ARCH=x86_64 JOBS="$JOBS" \
     BUSYBOX="$WORKSPACE/out/busybox" OPENSSL_BIN="$WORKSPACE/out/openssl" \
     CA_CERTS="$WORKSPACE/out/cacert.pem" MUSL="$WORKSPACE/musl" \
@@ -319,9 +334,9 @@ Build complete.
 Userland: $WORKSPACE/out
 OpenRC:   $WORKSPACE/openrc-stage
 X11:      $WORKSPACE/x11/stage
-Image:    $WORKSPACE/src/chiffon/build/milkos2/x86_64-qemu/disk.img
+Image:    $CHIFFON_DIR/build/milkos2/x86_64-qemu/disk.img
 To boot with a graphical QEMU window:
-  cd "$WORKSPACE/src/chiffon"
+  cd "$CHIFFON_DIR"
   make ENV=milkos2 ARCH=x86_64 BUSYBOX="$WORKSPACE/out/busybox" OPENSSL_BIN="$WORKSPACE/out/openssl" CA_CERTS="$WORKSPACE/out/cacert.pem" MUSL="$WORKSPACE/musl" OPENRC_STAGE="$WORKSPACE/openrc-stage" CHIFFON_X11=1 X11_STAGE="$WORKSPACE/x11/stage" run-gfx
 Then run startx inside milkOS 2.
 EOF

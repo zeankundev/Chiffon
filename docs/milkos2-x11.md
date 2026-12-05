@@ -6,6 +6,11 @@ Keyboard and pointer events are forwarded by the userland `xinput-bridge` from
 `/dev/tty0` direct-key mode and `/dev/input/event0`. No graphics server or
 input handling is moved into the kernel.
 
+The staged `twm` defaults use live window movement and avoid server grabs
+during moves so the input bridge can deliver mouse events while dragging.
+Personal `~/.twmrc` files override those defaults and should include both
+`NoGrabServer` and `OpaqueMove` to retain this behavior.
+
 The current built X11 stage and input bridge are x86_64. Build and boot the
 desktop image from the Chiffon checkout:
 
