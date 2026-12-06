@@ -5,18 +5,8 @@
 static int listed[NPROC];
 
 static void put(const char *path, const char *text) {
-    size_t l = strlen(text);
-    uint8_t *copy = kmalloc(l + 1);
-    if (!copy) return;
-    memcpy(copy, text, l + 1);
-    struct node *n = node_find(path);
-    if (!n) n = node_create(path, S_IFREG | 0444);
-    if (!n) { kfree(copy); return; }
-    if (!n->is_static) kfree(n->data);
-    n->data = copy; n->is_static = 0;
-    n->size = l; n->cap = l + 1;
-    n->mode = S_IFREG | 0444;
-    n->readonly = 1;
+    struct node *n = vfs_put_node(path, S_IFREG | 0444, (const uint8_t *)text, strlen(text));
+    if (n) n->readonly = 1;
 }
 static void drop(const char *path) { struct node *n = node_find(path); if (n) node_unlink(n); }
 
@@ -49,8 +39,15 @@ void procfs_refresh(void) {
     ksnprintf(buf, sizeof buf, "%lu.%02lu %lu.00\n", (unsigned long)(ticks / HZ), (unsigned long)(ticks % HZ), (unsigned long)(ticks / HZ));
     put("/proc/uptime", buf);
     put("/proc/loadavg", "0.00 0.00 0.00 1/1 1\n");
-    unsigned long tot = pmm_total_count() * 4, fr = pmm_free_count() * 4;
-    ksnprintf(buf, sizeof buf, "MemTotal:       %8lu kB\nMemFree:        %8lu kB\nMemAvailable:   %8lu kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n", tot, fr, fr);
+    unsigned long total = pmm_total_count() * (PAGE_SIZE / 1024) + heap_total_bytes() / 1024;
+    unsigned long free_frames = pmm_free_count() * (PAGE_SIZE / 1024);
+    size_t heap_free = heap_free_bytes(), cached = vfs_cache_bytes();
+    ksnprintf(buf, sizeof buf,
+              "MemTotal:       %8lu kB\nMemFree:        %8lu kB\nMemAvailable:   %8lu kB\n"
+              "Buffers:               0 kB\nCached:         %8lu kB\n"
+              "SwapTotal:             0 kB\nSwapFree:              0 kB\n",
+              total, free_frames + heap_free / 1024, free_frames + (heap_free + cached) / 1024,
+              (unsigned long)(cached / 1024));
     put("/proc/meminfo", buf);
     put("/proc/version", "Chiffon " VERSION " (" ARCH_NAME ")\n");
 	put("/proc/codename", VERNAME "\n");

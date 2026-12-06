@@ -218,6 +218,13 @@ uintptr_t arch_unmap(uintptr_t root, uintptr_t va) {
     __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
     return pa;
 }
+void arch_prune_user_tables(uintptr_t root, uintptr_t va) {
+    uintptr_t detached[3];
+    int count = mm_detach_empty_tables(root, va, 3, PTE_ADDR, detached);
+    if (count && root == cur_root)
+        __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+    for (int i = 0; i < count; i++) pmm_free(detached[i]);
+}
 void arch_sync_icache(void *va, size_t n) { (void)va; (void)n; }    /* coherent on x86 */
 
 /* ---------------- contexts ---------------- */

@@ -566,20 +566,27 @@ static long sys_mmap(uintptr_t addr, size_t len, int prot, int flags, long fd, l
         if ((uint64_t)off > size || len > size - (uint64_t)off) return -EINVAL;
         fb_phys = d->info.phys + off;
         if (fb_phys < d->info.phys || (fb_phys & (PAGE_SIZE - 1))) return -EINVAL;
-    } else if (f && f->node->lazy && node_load(f->node)) return -EIO;
+    }
+    struct node *source = f && !is_fb ? f->node : 0;
+    if (source && node_data_get(source)) return -EIO;
+    long result;
     if (flags & 0x10) {
-        if ((addr & (PAGE_SIZE - 1)) || addr < PAGE_SIZE) return -EINVAL;
         uintptr_t stack_base = USER_STACK_TOP - STACK_SIZE;
-        if (addr >= USER_TOP || len > USER_TOP - addr) return -EINVAL;
-        if (addr < stack_base && addr + len > stack_base - PAGE_SIZE)
-            return -EINVAL;
-        int r = mm_unmap(m, addr, len);
-        if (r) return r;
+        result = -EINVAL;
+        if ((addr & (PAGE_SIZE - 1)) || addr < PAGE_SIZE ||
+            addr >= USER_TOP || len > USER_TOP - addr ||
+            (addr < stack_base && addr + len > stack_base - PAGE_SIZE))
+            goto out;
+        result = mm_unmap(m, addr, len);
+        if (result) goto out;
     } else {
         uintptr_t limit = USER_STACK_TOP - STACK_SIZE * 8;
         addr = m->mmap_next;
         for (;;) {
-            if (addr >= limit || len > limit - addr) return -ENOMEM;
+            if (addr >= limit || len > limit - addr) {
+                result = -ENOMEM;
+                goto out;
+            }
             uintptr_t next = addr;
             for (int i = 0; i < m->nvma; i++) {
                 const struct vma *v = &m->vma[i];
@@ -595,14 +602,18 @@ static long sys_mmap(uintptr_t addr, size_t len, int prot, int flags, long fd, l
     else if (!f && (flags & 3) == 2) r = mm_map_anon(m, addr, len, prot, ANON_PRIVATE);
     else if (noexec) r = mm_map_noexec(m, addr, len, prot);
     else r = mm_map_prot(m, addr, len, prot);
-    if (r) return r;
-    if (f && !is_fb && (size_t)off < f->node->size) {
-        size_t n = f->node->size - off; if (n > len) n = len;
-        r = mm_load_bytes(m, addr, f->node->data + off, n);
-        if (r) { mm_unmap(m, addr, len); return r; }
+    result = r;
+    if (r) goto out;
+    if (source && (size_t)off < source->size) {
+        size_t n = source->size - off; if (n > len) n = len;
+        result = mm_load_bytes(m, addr, source->data + off, n);
+        if (result) { mm_unmap(m, addr, len); goto out; }
     }
     if (!(flags & 0x10)) m->mmap_next = addr + len;
-    return addr;
+    result = addr;
+out:
+    if (source) node_data_put(source);
+    return result;
 }
 
 static long sys_mremap(uintptr_t addr, size_t old, size_t size, unsigned long flags) {
@@ -1330,6 +1341,8 @@ static long sys_setfsgid(uint32_t gid) {
     return (long)old_fsgid;
 }
 
+#ifdef SYS_membarrier
+/* A local fence covers the x86 targets, which run userspace on one CPU. */
 static long sys_membarrier(int cmd, unsigned int flags, int cpu_id) {
     if (flags) return -EINVAL;
     switch (cmd) {
@@ -1344,6 +1357,7 @@ static long sys_membarrier(int cmd, unsigned int flags, int cpu_id) {
         return -EINVAL;
     }
 }
+#endif
 
 static long sys_prctl(int option, unsigned long arg2, unsigned long arg3, unsigned long arg4, unsigned long arg5) {
     (void)arg3;
@@ -1484,8 +1498,10 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_utimensat: return sys_utimensat(a0, a1, a2, a3);
     case SYS_getgroups: return sys_getgroups(a0, a1);
     case SYS_setgroups: return sys_setgroups(a0, a1);
-	case SYS_statx: return statx_path(a0, a1, a2, a3);
+    case SYS_statx: return statx_path(a0, a1, a2, a3);
+#ifdef SYS_membarrier
     case SYS_membarrier: return sys_membarrier(a0, a1, a2);
+#endif
     case SYS_prctl: return sys_prctl(a0, a1, a2, a3, a4);
 
     case SYS_clone: return sys_clone(tf, a0, a1, a2, CLONE_TLS_ARG(a3, a4), CLONE_CTID_ARG(a3, a4));

@@ -9,6 +9,7 @@
 
 #define PROT_EXEC 4
 #define MAP_PRIVATE 2
+#define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
 #define EACCES 13
 #define PAGE_BYTES 4096
@@ -22,6 +23,27 @@ static int fail(const char *stage) {
     chiffon_puts(stage);
     chiffon_puts("\n");
     return 1;
+}
+
+static long free_memory_kb(void) {
+    char meminfo[256];
+    int fd = chiffon_open("/proc/meminfo", O_RDONLY, 0);
+    if (fd < 0) return -1;
+    ssize_t size = chiffon_read(fd, meminfo, sizeof meminfo - 1);
+    chiffon_close(fd);
+    if (size <= 0) return -1;
+    meminfo[size] = 0;
+    const char *line = meminfo;
+    while (*line && *line != '\n') line++;
+    if (!*line) return -1;
+    line++;
+    for (const char *label = "MemFree:"; *label; label++)
+        if (*line++ != *label) return -1;
+    while (*line == ' ') line++;
+    if (*line < '0' || *line > '9') return -1;
+    long kb = 0;
+    while (*line >= '0' && *line <= '9') kb = kb * 10 + *line++ - '0';
+    return kb;
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -80,6 +102,20 @@ int main(int argc, char **argv, char **envp) {
         if (*p != (unsigned char)i) return fail("many mappings contents");
         if (chiffon_munmap((void *)p, PAGE_BYTES) != 0) return fail("many mappings cleanup");
     }
+    long before = free_memory_kb();
+    if (before < 0) return fail("read free memory");
+    /* Use a different leaf table on every iteration while keeping the
+     * address space alive. With no reclamation these leave 256 KiB behind. */
+    for (int i = 0; i < 64; i++) {
+        long addr = 0x30000000L + i * 0x200000L;
+        if (chiffon_mmap((void *)addr, PAGE_BYTES, rw, flags | MAP_FIXED, -1, 0) != addr)
+            return fail("sparse mmap");
+        if (chiffon_munmap((void *)addr, PAGE_BYTES) != 0)
+            return fail("sparse munmap");
+    }
+    long after = free_memory_kb();
+    if (after < 0 || after + 64 < before)
+        return fail("empty page tables reclaimed");
     chiffon_puts("PASS vm-probe\n");
     return 0;
 }

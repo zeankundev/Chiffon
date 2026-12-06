@@ -133,8 +133,11 @@ static void load_config(void) {
         char abs[PATH_MAX];
         if (vfs_resolve(paths[i], 1, abs)) continue;
         struct node *n = node_find(abs);
-        if (!n || node_load(n) || !n->data) continue;
-        cfg_load((const char *)n->data, n->size);
+        if (!n || node_data_get(n)) continue;
+        int found = n->data != 0;
+        if (found) cfg_load((const char *)n->data, n->size);
+        node_data_put(n);
+        if (!found) continue;
         kprintf("config: %s\n", abs);
         return;
     }

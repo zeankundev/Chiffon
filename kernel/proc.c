@@ -9,6 +9,36 @@ static uint8_t kstacks[NPROC][KSTACK_SIZE] __attribute__((aligned(16)));
 #define PGDN(x) ((x) & ~(PAGE_SIZE - 1))
 #define PGUP(x) (((x) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 
+/* All supported user page tables use 512 64-bit entries below the root,
+ * with bit 0 marking valid entries. The caller invalidates cached walks
+ * before returning the detached table frames to the allocator. */
+int mm_detach_empty_tables(uintptr_t root, uintptr_t va, unsigned levels, uint64_t address_mask,
+                           uintptr_t detached[3]) {
+    uint64_t *parents[3], *table = P2V(root);
+    int depth = 0, count = 0;
+    for (unsigned level = levels; level; level--) {
+        uint64_t *entry = &table[(va >> (12 + 9 * level)) & 511];
+        if (!(*entry & 1)) break;
+        parents[depth++] = entry;
+        table = P2V((uintptr_t)(*entry & address_mask));
+    }
+    while (depth) {
+        for (int i = 0; i < 512; i++)
+            if (table[i] & 1) return count;
+        uint64_t *entry = parents[--depth];
+        detached[count++] = (uintptr_t)(*entry & address_mask);
+        *entry = 0;
+        if (depth) table = P2V((uintptr_t)(*parents[depth - 1] & address_mask));
+    }
+    return count;
+}
+
+static void prune_user_tables(struct mm *mm, uintptr_t start, uintptr_t end) {
+    const uintptr_t span = PAGE_SIZE * 512;
+    for (uintptr_t a = start & ~(span - 1); a < end; a += span)
+        arch_prune_user_tables(mm->root, a);
+}
+
 static struct vma *vma_left(struct mm *mm, uintptr_t s, int dev, int noexec, int anon) {
     for (int i = 0; i < mm->nvma; i++)
         if (mm->vma[i].end == s && mm->vma[i].dev == dev && mm->vma[i].noexec == noexec && mm->vma[i].anon == anon)
@@ -45,6 +75,8 @@ static int map_pages(struct mm *mm, uintptr_t va, size_t len, uintptr_t phys, in
             uintptr_t pa = arch_unmap(mm->root, u);
             if (!dev) pmm_free(pa);
         }
+        /* A failed map may also have created an empty table at a. */
+        prune_user_tables(mm, s, a + PAGE_SIZE);
         return -ENOMEM;
     }
     if (left) left->end = e;
@@ -125,6 +157,7 @@ int mm_unmap(struct mm *mm, uintptr_t va, size_t len) {
             uintptr_t pa = arch_unmap(mm->root, a);
             if (pa && !v->dev) pmm_free(pa);
         }
+        prune_user_tables(mm, start, end);
         if (v->start >= s && v->end <= e) { mm->vma[i--] = mm->vma[--mm->nvma]; }
         else if (v->start >= s) v->start = e;
         else if (v->end <= e) v->end = s;
@@ -780,14 +813,17 @@ static int load_interp(struct mm *nm, const char *path, uintptr_t *entry) {
     struct node *n = node_find(abs);
     if (!n) return -ENOENT;
     if ((n->mode & S_IFMT) != S_IFREG || vfs_noexec(n)) return -EACCES;
-    if ((r = node_load(n))) return r;
+    if ((r = node_data_get(n))) return r;
     const uint8_t *img = n->data; size_t sz = n->size;
     const struct ehdr *eh = (const void *)img;
-    if (!elf_header_ok(eh, sz) || eh->type != ET_DYN) return -ENOEXEC;
     uintptr_t hi = 0, phdr_va = 0;
-    if ((r = load_segments(nm, img, sz, eh, INTERP_BASE, &hi, &phdr_va))) return r;
-    *entry = INTERP_BASE + eh->entry;
-    return 0;
+    if (!elf_header_ok(eh, sz) || eh->type != ET_DYN) r = -ENOEXEC;
+    else {
+        r = load_segments(nm, img, sz, eh, INTERP_BASE, &hi, &phdr_va);
+        if (!r) *entry = INTERP_BASE + eh->entry;
+    }
+    node_data_put(n);
+    return r;
 }
 
 extern const uint8_t _driver_loader_start[], _driver_loader_end[];
@@ -795,16 +831,20 @@ extern const uint8_t _hid_server_start[], _hid_server_end[];
 extern const uint8_t _fb_server_start[], _fb_server_end[];
 
 /* #!interp [optarg]: run the interpreter with the script path as the next argument. */
-static int proc_exec_script(struct proc* p, const char* script, const uint8_t* img, size_t sz,
+static int proc_exec_script(struct proc* p, const char* script, struct node *image,
     char** argv, char** envp, struct trapframe* tf) {
     static int depth;                       /* nested #! lines: stop at a small limit */
-    if (depth >= 4) return -ENOEXEC;
+    if (depth >= 4) { node_data_put(image); return -ENOEXEC; }
 
     char* line = kmalloc(PATH_MAX);
-    if (!line) return -ENOMEM;
+    if (!line) { node_data_put(image); return -ENOMEM; }
     size_t n = 0;
-    while (n < sz && n < PATH_MAX - 1 && img[n] != '\n') { line[n] = img[n]; n++; }
+    while (n < image->size && n < PATH_MAX - 1 && image->data[n] != '\n') {
+        line[n] = image->data[n];
+        n++;
+    }
     line[n] = 0;
+    node_data_put(image);
 
     char* s = line + 2;                     /* skip "#!" */
     while (*s == ' ' || *s == '\t') s++;
@@ -844,6 +884,7 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     int fb_server = p->driver_bootstrap && !strcmp(path, "/bin/fbserver");
     const uint8_t *img;
     size_t sz;
+    struct node *image_node = 0;
     int hid_server = p->driver_bootstrap && !strcmp(path, "/bin/hidserver");
     if (hid_server) {
         img = _hid_server_start;
@@ -860,20 +901,24 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
         struct node *n = node_find(abs);
         if (!n) return -ENOENT;
         if ((n->mode & S_IFMT) != S_IFREG || vfs_noexec(n)) return -EACCES;
-        if ((r = node_load(n))) return r;
+        if ((r = node_data_get(n))) return r;
+        image_node = n;
         img = n->data;
         sz = n->size;
     }
-    if (!boot_loader && !fb_server && !hid_server && sz >= 2 && img[0] == '#' && img[1] == '!')
-        return proc_exec_script(p, abs, img, sz, argv, envp, tf);
+    if (image_node && sz >= 2 && img[0] == '#' && img[1] == '!')
+        return proc_exec_script(p, abs, image_node, argv, envp, tf);
     const struct ehdr *eh = (const void *)img;
-    if (!elf_header_ok(eh, sz) || (eh->type != ET_EXEC && eh->type != ET_DYN)) return -ENOEXEC;
+    if (!elf_header_ok(eh, sz) || (eh->type != ET_EXEC && eh->type != ET_DYN)) {
+        r = -ENOEXEC;
+        goto out_image;
+    }
 
     struct mm *nm = kmalloc(sizeof *nm);
-    if (!nm) return -ENOMEM;
+    if (!nm) { r = -ENOMEM; goto out_image; }
     memset(nm, 0, sizeof *nm);
     nm->root = arch_aspace_new();
-    if (!nm->root) { kfree(nm); return -ENOMEM; }
+    if (!nm->root) { r = -ENOMEM; goto fail; }
     uintptr_t bias = eh->type == ET_DYN ? PIE_BASE : 0;
     uintptr_t hi = 0, phdr_va = 0, interp_base = 0;
     if ((r = load_segments(nm, img, sz, eh, bias, &hi, &phdr_va))) goto fail;
@@ -930,6 +975,10 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
         {AT_CLKTCK, HZ}, {AT_HWCAP, AUX_HWCAP}, {AT_NULL, 0},
     };
     for (int i = 0; i < naux; i++) { w[k++] = aux[i][0]; w[k++] = aux[i][1]; }
+    if (image_node) {
+        node_data_put(image_node);
+        image_node = 0;
+    }
     r = mm_copyout(nm, sp, buf, total);
     kfree(buf);
     if (r) goto fail;
@@ -962,6 +1011,8 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
 fail:
     mm_free(nm);
     kfree(nm);
+out_image:
+    if (image_node) node_data_put(image_node);
     return r;
 }
 

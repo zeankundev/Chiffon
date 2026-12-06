@@ -175,6 +175,8 @@ size_t pmm_free_count(void);
 size_t pmm_total_count(void);
 void heap_init(void *base, size_t size);
 void heap_add_region(void *base, size_t size);          /* a second kernel-heap region */
+size_t heap_total_bytes(void);
+size_t heap_free_bytes(void);
 void *kmalloc(size_t n);
 void kfree(void *p);
 void *krealloc(void *p, size_t n);
@@ -309,6 +311,8 @@ int  mm_map_fb(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa, int prot, 
 int  mm_protect(struct mm *mm, uintptr_t va, size_t len, int prot);
 void mm_free(struct mm *mm);
 int  mm_unmap(struct mm *mm, uintptr_t va, size_t len);
+int mm_detach_empty_tables(uintptr_t root, uintptr_t va, unsigned levels, uint64_t address_mask,
+                           uintptr_t detached[3]);
 int  mm_copyout(struct mm *mm, uintptr_t va, const void *src, size_t len);
 int  mm_load_bytes(struct mm *mm, uintptr_t va, const void *src, size_t len);
 int  mm_user_write(struct mm *mm, uintptr_t va, size_t len);
@@ -317,13 +321,17 @@ int  uwok(uintptr_t va, size_t len);
 int  ustrcpy(char *dst, uintptr_t usrc, size_t max);
 
 enum { DEV_NONE, DEV_NULL, DEV_ZERO, DEV_TTY, DEV_FB, DEV_INPUT, DEV_RANDOM, DEV_KMSG, DEV_PTMX };
+enum node_data_state { NODE_DATA_MEMORY, NODE_DATA_UNLOADED, NODE_DATA_CLEAN };
 struct tmp_mount;
 struct node {
     char *path; uint32_t mode; int dev;
     int minor;       /* DEV_TTY: which terminal (serial, screen N, or a TTY_*_MINOR alias) */
     uint8_t *data; size_t size, cap; int is_static;
     uint32_t ino, mtime;
-    const struct fs_driver *fs; uint32_t fs_ino; int lazy;
+    const struct fs_driver *fs; uint32_t fs_ino;
+    enum node_data_state data_state;
+    unsigned data_refs;
+    struct node *cache_prev, *cache_next;
     int refs;        /* open file descriptions that use this node */
     int unlinked;    /* removed from the tree; freed when the last open file closes */
     int base;        /* 1 = unchanged since the disk was mounted (never written to the log) */
@@ -382,7 +390,11 @@ int  vfs_ready(void);                                  /* 1 once vfs_init has ru
 void vfs_load_cpio(const void *cpio, size_t size);     /* import an initramfs */
 void vfs_finish(void);                                 /* /dev, /tmp */
 struct node *vfs_add(const char *abs, uint32_t mode, uint64_t size, uint32_t fs_ino, const struct fs_driver *fs);
-int  node_load(struct node *n);
+/* Hold file data across allocations and release it after the last use. */
+int  node_data_get(struct node *n);
+void node_data_put(struct node *n);
+size_t vfs_cache_bytes(void);
+size_t vfs_cache_reclaim(size_t bytes);
 int  blk_mount_root(int part);                         /* block.c: 0 = auto */
 int  vfs_resolve(const char *in, int follow_last, char *out);
 struct node *node_find(const char *abs);
@@ -412,7 +424,6 @@ void vfs_init(void);
 void vfs_load_cpio(const void *cpio, size_t size);
 void vfs_finish(void);
 struct node *vfs_add(const char *abs, uint32_t mode, uint64_t size, uint32_t fs_ino, const struct fs_driver *fs);
-int  node_load(struct node *n);
 int  blk_mount_root(int part);
 int  vfs_resolve(const char *in, int follow_last, char *out);
 struct node *node_find(const char *abs);

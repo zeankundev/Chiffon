@@ -26,6 +26,7 @@ int arch_map_device_user(uintptr_t root, uintptr_t va, uintptr_t pa, int prot);
 void arch_protect(uintptr_t root, uintptr_t va, int prot);
 int arch_page_prot(uintptr_t root, uintptr_t va);
 uintptr_t arch_unmap(uintptr_t root, uintptr_t va);
+void arch_prune_user_tables(uintptr_t root, uintptr_t va);
 uintptr_t arch_translate(uintptr_t root, uintptr_t va);
 void arch_sync_icache(void *va, size_t n);
 

@@ -9,6 +9,8 @@ Boot, exception dispatch, scheduling, processes, virtual and physical memory, IP
 
 The loader launches the framebuffer and USB HID services in separate user address spaces. The framebuffer process receives an exclusive pixel-buffer grant. The HID process receives bounded copies of USB reports over IPC. Kernel drivers retain xHCI, removable storage, DMA and interrupt routing. A server's exit wakes waiting callers with `-EPIPE`. The loader can launch a replacement, and clients look up its new port. [Subsystem placement](docs/hybrid/MANIFEST.md) · [Tested configurations](docs/RELEASE_EVIDENCE.md)
 
+The kernel returns empty user page tables to the frame allocator when mappings are removed. The VFS reclaims the least recently used idle disk buffers when a heap allocation needs space. The cache targets one quarter of the heap and can retain one larger buffer for sequential reads. `/proc/meminfo` reports both memory pools and includes reclaimable file data in `MemAvailable`. [Memory manager](kernel/mm.c) · [VFS cache](kernel/vfs.c)
+
 ## Building & Running
 To build the `demo` environment, only run this.
 ```bash

@@ -12,6 +12,46 @@ static struct node **nodes;
 static uint32_t next_ino = 1;
 static const char *root_fstype = "rootfs";
 
+/* Only idle, clean disk buffers are on this list, oldest first. The VFS and
+ * heap use the kernel lock. Reclaim only frees heap blocks and never does I/O. */
+static struct node *cache_first, *cache_last;
+static size_t cache_bytes;
+
+static void cache_remove(struct node *n) {
+    if (n->cache_prev) n->cache_prev->cache_next = n->cache_next;
+    else cache_first = n->cache_next;
+    if (n->cache_next) n->cache_next->cache_prev = n->cache_prev;
+    else cache_last = n->cache_prev;
+    n->cache_prev = n->cache_next = 0;
+    cache_bytes -= n->cap;
+}
+
+size_t vfs_cache_bytes(void) { return cache_bytes; }
+
+size_t vfs_cache_reclaim(size_t bytes) {
+    size_t freed = 0;
+    while (cache_first && freed < bytes) {
+        struct node *n = cache_first;
+        cache_remove(n);
+        freed += n->cap;
+        kfree(n->data);
+        n->data = 0;
+        n->cap = 0;
+        n->data_state = NODE_DATA_UNLOADED;
+    }
+    return freed;
+}
+
+static void node_free_data(struct node *n) {
+    if (n->data_refs) panic("vfs: freeing file data in use");
+    if (n->data_state == NODE_DATA_CLEAN) cache_remove(n);
+    if (!n->is_static) kfree(n->data);
+    n->data = 0;
+    n->cap = 0;
+    n->is_static = 0;
+    n->data_state = NODE_DATA_MEMORY;
+}
+
 /* The flat VFS supports disjoint tmpfs overlays. Covered nodes keep their slots
  * so unmount never needs to allocate and journal compaction can still see them. */
 static struct tmp_mount {
@@ -64,7 +104,7 @@ static void node_free(struct node *n) {
         n->mount->bytes -= n->cap;
         n->mount->inodes--;
     }
-    if (!n->is_static) kfree(n->data);
+    node_free_data(n);
     kfree(n->path);
     kfree(n);
 }
@@ -113,6 +153,11 @@ int node_unlink(struct node *n) {
             nodes[i] = 0;
             n->unlinked = 1;
             if (n->refs == 0) node_free(n);
+            else if (n->data_state == NODE_DATA_CLEAN) {
+                /* Keep bytes already read from removable media after detach. */
+                if (!n->data_refs) cache_remove(n);
+                n->data_state = NODE_DATA_MEMORY;
+            }
             return 0;
         }
     return -ENOENT;
@@ -211,7 +256,6 @@ int vfs_resolve(const char *in, int follow_last, char *out) {
 
 /* ---- file contents ---- */
 static int node_make_dynamic(struct node *n) {
-    if (n->lazy) { int r = node_load(n); if (r) return r; }
     if (!n->is_static) return 0;
     if (n->size > (size_t)-1 - 256) return -ENOMEM;
     size_t cap = n->size + 256;
@@ -221,7 +265,7 @@ static int node_make_dynamic(struct node *n) {
     n->data = d; n->cap = cap; n->is_static = 0;
     return 0;
 }
-static int node_reserve(struct node *n, size_t size) {
+static int node_grow_buffer(struct node *n, size_t size) {
     int r = node_make_dynamic(n);
     if (r) return r;
     if (size <= n->cap) return 0;
@@ -240,14 +284,26 @@ static int node_reserve(struct node *n, size_t size) {
     return 0;
 }
 
-int vfs_copy_contents(struct node *dst, struct node *src) {
-    if (src->lazy && node_load(src)) return -EIO;
-    if (!src->size) return 0;
-    int r = node_reserve(dst, src->size);
+static int node_reserve(struct node *n, size_t size) {
+    int r = node_data_get(n);
     if (r) return r;
-    memcpy(dst->data, src->data, src->size);
-    dst->size = src->size;
-    return 0;
+    r = node_grow_buffer(n, size);
+    /* Only a successful write reservation takes ownership of a clean buffer. */
+    if (!r) n->data_state = NODE_DATA_MEMORY;
+    node_data_put(n);
+    return r;
+}
+
+int vfs_copy_contents(struct node *dst, struct node *src) {
+    if (!src->size) return 0;
+    if (node_data_get(src)) return -EIO;
+    int r = node_reserve(dst, src->size);
+    if (!r) {
+        memcpy(dst->data, src->data, src->size);
+        dst->size = src->size;
+    }
+    node_data_put(src);
+    return r;
 }
 
 int vfs_truncate(struct node *n, size_t size) {
@@ -259,13 +315,12 @@ int vfs_truncate(struct node *n, size_t size) {
         if (r) return r;
         memset(n->data + n->size, 0, size - n->size);
     } else if (!size) {
-        if (!n->is_static) kfree(n->data);
         if (n->mount) n->mount->bytes -= n->cap;
-        n->data = 0;
-        n->cap = 0;
-        n->is_static = n->lazy = 0;
-    } else if (n->lazy && node_load(n)) {
-        return -EIO;
+        node_free_data(n);
+    } else if (size < n->size && n->data_state != NODE_DATA_MEMORY) {
+        if (node_data_get(n)) return -EIO;
+        n->data_state = NODE_DATA_MEMORY;
+        node_data_put(n);
     }
     n->size = size;
     n->mtime = clock_realtime_seconds();
@@ -419,11 +474,12 @@ ssize_t file_read(struct file *f, void *buf, size_t n) {
     case DEV_FB: { ssize_t r = fb_read(f->off, buf, n); if (r > 0) f->off += r; return r; }
     case DEV_INPUT: return input_read(buf, n, f->flags & O_NONBLOCK);
     }
-    if (nd->lazy && node_load(nd)) return -EIO;
-    if (f->off >= nd->size) return 0;
+    if (!n || f->off >= nd->size) return 0;
+    if (node_data_get(nd)) return -EIO;
     if (n > nd->size - f->off) n = nd->size - f->off;
     memcpy(buf, nd->data + f->off, n);
     f->off += n;
+    node_data_put(nd);
     return n;
 }
 ssize_t file_write(struct file *f, const void *buf, size_t n) {
@@ -571,19 +627,40 @@ void vfs_init(void) {
 
 struct node *vfs_add(const char *abs, uint32_t mode, uint64_t size, uint32_t fs_ino, const struct fs_driver *fs) {
     struct node *n = node_find(abs);
+    if (n && (n->data || n->data_refs)) return 0;
     if (!n) n = node_create(abs, mode);
     if (!n) return 0;
     n->mode = mode; n->size = size; n->fs = fs; n->fs_ino = fs_ino;
-    n->lazy = ((mode & S_IFMT) == S_IFREG) && size > 0;
+    n->data_state = (mode & S_IFMT) == S_IFREG && size > 0 ? NODE_DATA_UNLOADED : NODE_DATA_MEMORY;
     return n;
 }
-int node_load(struct node *n) {
-    if (!n->lazy) return 0;
-    uint8_t *b = kmalloc(n->size ? n->size : 1);
-    if (!b) return -ENOMEM;
-    if (n->fs->read(n, b)) { kfree(b); return -EIO; }
-    n->data = b; n->cap = n->size; n->is_static = 0; n->lazy = 0;
+int node_data_get(struct node *n) {
+    if (n->data_state == NODE_DATA_UNLOADED) {
+        uint8_t *b = kmalloc(n->size);
+        if (!b) return -ENOMEM;
+        if (n->fs->read(n, b)) { kfree(b); return -EIO; }
+        n->data = b;
+        n->cap = n->size;
+        n->data_state = n->unlinked ? NODE_DATA_MEMORY : NODE_DATA_CLEAN;
+    } else if (n->data_state == NODE_DATA_CLEAN && !n->data_refs) {
+        cache_remove(n);
+    }
+    n->data_refs++;
     return 0;
+}
+
+void node_data_put(struct node *n) {
+    if (--n->data_refs || n->data_state != NODE_DATA_CLEAN) return;
+    n->cache_prev = cache_last;
+    if (cache_last) cache_last->cache_next = n;
+    else cache_first = n;
+    cache_last = n;
+    cache_bytes += n->cap;
+    size_t limit = heap_total_bytes() / 4;
+    /* Keep the newest buffer between reads of a file larger than the cache
+     * target. The allocator can still reclaim it when it needs space. */
+    if (n->cap > limit) limit = n->cap;
+    if (cache_bytes > limit) vfs_cache_reclaim(cache_bytes - limit);
 }
 
 struct node *vfs_put_node(const char *abs, uint32_t mode, const uint8_t *data, size_t size) {
@@ -599,9 +676,9 @@ struct node *vfs_put_node(const char *abs, uint32_t mode, const uint8_t *data, s
         n = node_create(abs, mode);
         if (!n) { kfree(d); return 0; }
     }
-    if (!n->is_static) kfree(n->data);
+    node_free_data(n);
     n->data = d; n->cap = size; n->size = size;
-    n->is_static = 0; n->lazy = 0; n->fs = 0; n->fs_ino = 0;
+    n->fs = 0; n->fs_ino = 0;
     n->mode = mode;
     n->base = 0;
     return n;

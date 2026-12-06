@@ -147,6 +147,13 @@ uintptr_t arch_unmap(uintptr_t root, uintptr_t va) {
     __asm__ volatile("dsb ishst; tlbi vaae1is,%0; dsb ish; isb" :: "r"(va >> 12) : "memory");
     return pa;
 }
+void arch_prune_user_tables(uintptr_t root, uintptr_t va) {
+    uintptr_t detached[3];
+    int count = mm_detach_empty_tables(root, va, 3, PA_MASK, detached);
+    if (count)
+        __asm__ volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
+    for (int i = 0; i < count; i++) pmm_free(detached[i]);
+}
 void arch_sync_icache(void *va, size_t n) {
     uintptr_t a = (uintptr_t)va & ~63UL, e = (uintptr_t)va + n;
     for (uintptr_t p = a; p < e; p += 64) __asm__ volatile("dc cvau,%0" :: "r"(p) : "memory");

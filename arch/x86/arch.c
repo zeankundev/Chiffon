@@ -223,6 +223,17 @@ uintptr_t arch_unmap(uintptr_t root, uintptr_t va) {
     __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
     return pa;
 }
+void arch_prune_user_tables(uintptr_t root, uintptr_t va) {
+    uint64_t entry = pdpt(root)[va >> 30];
+    if (!(entry & PTE_P)) return;
+    /* PAE loads the root entries into the CPU on CR3 writes. Keep those page
+     * directories until address-space teardown and reclaim empty leaf tables. */
+    uintptr_t detached[3];
+    int count = mm_detach_empty_tables((uintptr_t)(entry & PTE_ADDR), va, 1, PTE_ADDR, detached);
+    if (count && root == current_root)
+        __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+    for (int i = 0; i < count; i++) pmm_free(detached[i]);
+}
 void arch_sync_icache(void *va, size_t n) { (void)va; (void)n; }
 
 int arch_map_device(uintptr_t pa, size_t len) {

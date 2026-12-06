@@ -65,6 +65,8 @@
 #define SYS_rt_sigprocmask 135
 #define SYS_rt_sigreturn 139
 #define SYS_reboot 142
+#define SYS_setfsuid 151
+#define SYS_setfsgid 152
 #define SYS_setpgid 154
 #define SYS_getpgid 155
 #define SYS_getsid 156
@@ -74,6 +76,7 @@
 #define SYS_uname 160
 #define SYS_sethostname 161
 #define SYS_umask 166
+#define SYS_prctl 167
 #define SYS_gettimeofday 169
 #define SYS_settimeofday 170
 #define SYS_getpid 172
@@ -97,6 +100,7 @@
 #define SYS_wait4 260
 #define SYS_prlimit64 261
 #define SYS_getrandom 278
+#define SYS_statx 291
 #define SYS_rseq 293
 
 #define SYS_socket 198

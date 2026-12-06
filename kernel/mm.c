@@ -115,6 +115,7 @@ struct hdr { size_t size, free; } __attribute__((aligned(16)));
 #define HEAP_REGIONS 4
 static struct { uint8_t *s, *e; } hreg[HEAP_REGIONS];
 static int nhreg;
+static size_t heap_total, heap_free;
 
 void heap_add_region(void *base, size_t size) {
     if (nhreg == HEAP_REGIONS || size < 2 * sizeof(struct hdr)) return;
@@ -122,8 +123,16 @@ void heap_add_region(void *base, size_t size) {
     struct hdr *h = base;
     h->size = size - sizeof *h; h->free = 1;
     nhreg++;
+    heap_total += size;
+    heap_free += size;
 }
-void heap_init(void *base, size_t size) { nhreg = 0; heap_add_region(base, size); }
+void heap_init(void *base, size_t size) {
+    nhreg = 0;
+    heap_total = heap_free = 0;
+    heap_add_region(base, size);
+}
+size_t heap_total_bytes(void) { return heap_total; }
+size_t heap_free_bytes(void) { return heap_free; }
 
 static struct hdr *heap_block(uint8_t *p, uint8_t *end) {
     struct hdr *h = (struct hdr *)p;
@@ -150,10 +159,7 @@ static struct hdr *heap_allocation(void *ptr, int *region) {
     panic("heap: invalid or already freed allocation");
 }
 
-void *kmalloc(size_t n) {
-    if (n > (size_t)-1 - 15) return 0;
-    n = (n + 15) & ~15UL;
-    if (!n) n = 16;
+static void *heap_alloc(size_t n) {
     for (int r = 0; r < nhreg; r++)
         for (uint8_t *p = hreg[r].s; p < hreg[r].e; p += sizeof(struct hdr) + ((struct hdr *)p)->size) {
             struct hdr *h = heap_block(p, hreg[r].e);
@@ -164,15 +170,28 @@ void *kmalloc(size_t n) {
                 h->size = n;
             }
             h->free = 0;
+            heap_free -= sizeof *h + h->size;
             return p + sizeof *h;
         }
     return 0;
+}
+void *kmalloc(size_t n) {
+    if (n > (size_t)-1 - 15) return 0;
+    n = (n + 15) & ~15UL;
+    if (!n) n = 16;
+    if (n >= heap_total) return 0;
+    void *p;
+    do {
+        p = heap_alloc(n);
+    } while (!p && vfs_cache_reclaim(n));
+    return p;
 }
 void kfree(void *ptr) {
     if (!ptr) return;
     int r;
     struct hdr *allocation = heap_allocation(ptr, &r);
     allocation->free = 1;
+    heap_free += sizeof *allocation + allocation->size;
     for (uint8_t *p = hreg[r].s; p < hreg[r].e;) {
         struct hdr *h = heap_block(p, hreg[r].e);
         uint8_t *nx = p + sizeof *h + h->size;

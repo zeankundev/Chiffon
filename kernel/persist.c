@@ -186,9 +186,10 @@ static int rec_put(int slot, uint32_t *pos, uint32_t type, uint32_t mode,
 
 static int payload(struct node *n, const void **d, uint32_t *len) {
     *d = 0; *len = 0;
-    if ((n->mode & S_IFMT) == S_IFREG || S_ISLNK(n->mode)) {
-        if (n->size > PST_SLOT_BYTES) return -ENOSPC;
-        if (n->lazy && node_load(n)) return -EIO;
+    int has_data = (n->mode & S_IFMT) == S_IFREG || S_ISLNK(n->mode);
+    if (has_data && n->size > PST_SLOT_BYTES) return -ENOSPC;
+    if (node_data_get(n)) return -EIO;
+    if (has_data) {
         *d = n->data;
         *len = (uint32_t)n->size;
     }
@@ -204,7 +205,9 @@ static int snap_node(struct node *n, void *c) {
     const void *d; uint32_t len;
     int r = payload(n, &d, &len);
     if (r) return r;
-    return rec_put(s->slot, &s->pos, REC_PUT, n->mode, n->path, d, len);
+    r = rec_put(s->slot, &s->pos, REC_PUT, n->mode, n->path, d, len);
+    node_data_put(n);
+    return r;
 }
 
 static int mark_flushed(struct node *n, void *ctx) {
@@ -247,7 +250,9 @@ static int log_node(struct node *n) {
     const void *d; uint32_t len;
     int r = payload(n, &d, &len);
     if (r) return r;
-    return log_rec(REC_PUT, n->mode, n->path, d, len);
+    r = log_rec(REC_PUT, n->mode, n->path, d, len);
+    node_data_put(n);
+    return r;
 }
 
 /* ---- replay ---- */
