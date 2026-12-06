@@ -2,7 +2,11 @@
 #include "socket.h"
 
 #ifndef MAXNODES
+#ifdef CHI_TINY
 #define MAXNODES 4096                      /* max files+dirs in the whole tree */
+#else
+#define MAXNODES 16384                     /* desktop rootfs plus runtime files */
+#endif
 #endif
 static struct node **nodes;
 static uint32_t next_ino = 1;
@@ -327,6 +331,7 @@ int file_close(struct file *f) {
     int r = 0;
     if (f->type == F_NODE && f->node) {
         struct node *n = f->node;
+        if (f->fb_writing) vt_graphics_put();
         pty_close(f);
         r = persist_flush(n);
         if (n->mount) n->mount->open_files--;
@@ -436,7 +441,7 @@ ssize_t file_write(struct file *f, const void *buf, size_t n) {
         int m = f->pty_minor ? f->pty_minor : tty_resolve(nd->minor);
         return m < 0 ? m : tty_write(m, buf, n);
     }
-    case DEV_FB: { ssize_t r = fb_write(f->off, buf, n); if (r > 0) f->off += r; return r; }
+    case DEV_FB: return fb_write(f, buf, n);
     case DEV_INPUT: return -EINVAL;
     case DEV_KMSG: return -EPERM;
     }
@@ -546,6 +551,11 @@ static int mkparents(const char *abs) {
         }
     return 0;
 }
+/* node_create returns NULL for either a full table or an allocation failure. */
+static int node_create_error(void) {
+    for (int i = 0; i < MAXNODES; i++) if (!nodes[i]) return -ENOMEM;
+    return -ENOSPC;
+}
 static void mkdev(const char *path, int dev, int minor) {
     struct node *n = node_find(path);
     if (!n) n = node_create(path, S_IFCHR | 0666);
@@ -651,10 +661,10 @@ static int cpio_walk(const uint8_t *p, size_t remaining, int install) {
         char abs[PATH_MAX];
         abs[0] = '/'; strlcpy(abs + 1, name, sizeof abs - 1);
         int r = mkparents(abs);
-        if (r) return r;
+        if (r) return r == -ENOMEM ? node_create_error() : r;
         struct node *n = node_find(abs);
         if (!n) n = node_create(abs, mode);
-        if (!n) return -ENOMEM;
+        if (!n) return node_create_error();
         if ((n->mode & S_IFMT) != (mode & S_IFMT)) return -EINVAL;
         n->mode = mode;
         if ((mode & S_IFMT) == S_IFREG || S_ISLNK(mode)) { n->data = (uint8_t *)data; n->size = fsz; n->is_static = 1; }

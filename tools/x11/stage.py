@@ -5,6 +5,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+TWM_FONT = "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1"
+
+
 def stage(root, packages, bridge):
     root, packages, bridge = root.resolve(), packages.resolve(), bridge.resolve()
     if root == packages or packages in root.parents or root in packages.parents:
@@ -64,17 +67,28 @@ def stage(root, packages, bridge):
     if not twmrc.is_file():
         raise SystemExit(f"twm system configuration is missing from {packages}")
     config = twmrc.read_text()
-    # The upstream Helvetica fonts are not in the staged font set.
+    # Xlib's UTF-8 font set uses ISO8859-1 for ASCII. Name that version
+    # of xterm's 6x13 typeface explicitly so twm can load those glyphs.
     config = re.sub(r'^(TitleFont|ResizeFont|MenuFont|IconFont|IconManagerFont)\s+"[^"]*"',
-                    r'\1 "fixed"', config, flags=re.MULTILINE)
+                    rf'\1 "{TWM_FONT}"', config, flags=re.MULTILINE)
+    menu = ('"Image Viewer" f.exec "exec xterm -title ImageViewer -e /usr/bin/image-viewer &"\n'
+            '"Files" f.exec "exec pcmanfm &"\n'
+            '"Calculator" f.exec "exec xcalc &"\n')
+    config, count = re.subn(r'(menu\s+"defops"\s*\{)',
+                            lambda match: match.group(1) + "\n" + menu,
+                            config, count=1)
+    if not count:
+        raise SystemExit("twm default menu is missing from the X11 stage")
     twmrc.write_text("NoGrabServer\nOpaqueMove\n" + config)
     fonts = Path("usr/share/fonts/X11/misc")
-    for name in ("6x13.pcf.gz", "6x13-ISO8859-1.pcf.gz", "9x15.pcf.gz", "cursor.pcf.gz", "fonts.alias"):
+    twm_font = fonts / "6x13-ISO8859-1.pcf.gz"
+    if not (packages / twm_font).is_file():
+        raise SystemExit(f"twm bitmap font is missing from {packages / twm_font}")
+    copy(packages / twm_font, twm_font)
+    for name in ("6x13.pcf.gz", "9x15.pcf.gz", "cursor.pcf.gz", "fonts.alias"):
         source = packages / fonts / name
         if source.is_file():
             copy(source, fonts / name)
-    if not any((root / fonts).glob("*.pcf.gz")):
-        raise SystemExit(f"X11 misc fonts are missing from {packages / fonts}")
     if not (root / fonts / "fonts.alias").exists():
         (root / fonts / "fonts.alias").write_text(
             "fixed -misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso10646-1\n")
@@ -89,6 +103,8 @@ def stage(root, packages, bridge):
         entry.symlink_to("../../devices/platform/framebuffer/graphics/fb0")
     here = Path(__file__).resolve().parent
     copy(here / "fbdev.conf", "etc/X11/xorg.conf")
+    copy(here / "image-viewer.sh", "usr/bin/image-viewer")
+    (root / "usr/bin/image-viewer").chmod(0o755)
     for path in ("tmp/.X11-unix", "var/lib/xkb", "var/log", "root"):
         (root / path).mkdir(parents=True, exist_ok=True)
     (root / "tmp/.X11-unix").chmod(0o1777)

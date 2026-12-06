@@ -184,6 +184,8 @@ void kmain(uintptr_t bootinfo) {
         int part = (!strncmp(root, "disk", 4) && root[4] >= '1' && root[4] <= '4') ? root[4] - '0' : 0;
         int r = blk_mount_root(part);
         if (r == 0) mounted = 1;
+        else if (!kstrcasecmp(root, "module"))
+            panic("root: cannot mount boot module (error %d)", -r);
         else kprintf("root: no usable disk volume (%d), falling back to initramfs\n", -r);
     }
     if (!mounted) vfs_load_cpio(_initrd_start, _initrd_end - _initrd_start);

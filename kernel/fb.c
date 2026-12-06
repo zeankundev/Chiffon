@@ -129,16 +129,22 @@ ssize_t fb_read(uint64_t off, void *buf, size_t n) {
     memcpy(buf, primary->info.virt + off, n);
     return n;
 }
-ssize_t fb_write(uint64_t off, const void *buf, size_t n) {
+ssize_t fb_write(struct file *f, const void *buf, size_t n) {
+    size_t off = f->off;
     if (!primary) return -ENODEV;
     if (off >= primary->info.size) return -28;
     if (n > primary->info.size - off) n = primary->info.size - off;
     if (!n) return 0;
+    if (!f->fb_writing) {
+        f->fb_writing = 1;
+        vt_graphics_get();
+    }
     memcpy(primary->info.virt + off, buf, n);
     /* the rows this write touched (full width: the device refreshes whole scanlines) */
     uint32_t p = primary->info.pitch ? primary->info.pitch : 1;
     uint32_t y0 = (uint32_t)(off / p), y1 = (uint32_t)((off + n - 1) / p);
     fb_damage(primary, 0, y0, primary->info.width, y1 - y0 + 1);
+    f->off += n;
     return n;
 }
 

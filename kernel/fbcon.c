@@ -40,7 +40,12 @@ static void draw(int x, int y, uint16_t cell) {
         }
     }
 }
-static void redraw_all(void) { fb_fill(fb, 0, 0, fb->info.width, fb->info.height, 0); }
+static void redraw_all(void) {
+    struct fb_info *i = &fb->info;
+    if (fb->pan && (i->xoff || i->yoff) && !fb->pan(fb, 0, 0))
+        i->xoff = i->yoff = 0;
+    fb_fill(fb, 0, 0, i->width, i->height, 0);
+}
 static struct vt_display display = { "fbcon", 0, 0, draw, redraw_all };
 static void fbcon_write(int c) { vt_write(0, c); }     /* kernel messages land on /dev/tty1 */
 

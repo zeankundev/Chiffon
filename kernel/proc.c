@@ -63,15 +63,27 @@ int mm_map_noexec(struct mm *mm, uintptr_t va, size_t len, int prot) {
 int mm_map(struct mm *mm, uintptr_t va, size_t len) {
     return mm_map_prot(mm, va, len, VM_READ | VM_WRITE);
 }
+static int mm_has_writable_fb(const struct mm *mm) {
+    for (int i = 0; i < mm->nvma; i++)
+        if (mm->vma[i].dev == VMA_FB_RW) return 1;
+    return 0;
+}
+
 /* Map physical device memory at va. These pages are never handed to the page allocator. */
-int mm_map_dev_prot(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa, int prot, int writable) {
+static int mm_map_device(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa, int prot, int dev) {
     if (!pa || ((pa | va) & (PAGE_SIZE - 1)) || len > USER_TOP || PGUP(len) > UINTPTR_MAX - pa)
         return -EINVAL;
-    if (!writable && (prot & VM_WRITE)) return -EACCES;
-    return map_pages(mm, va, len, pa, writable ? VMA_DEVICE_RW : VMA_DEVICE_RO, prot, 1, ANON_NONE);
+    if (dev == VMA_DEVICE_RO && (prot & VM_WRITE)) return -EACCES;
+    return map_pages(mm, va, len, pa, dev, prot, 1, ANON_NONE);
 }
 int mm_map_dev(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa) {
-    return mm_map_dev_prot(mm, va, len, pa, VM_READ | VM_WRITE, 1);
+    return mm_map_device(mm, va, len, pa, VM_READ | VM_WRITE, VMA_DEVICE_RW);
+}
+int mm_map_fb(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa, int prot, int writable) {
+    int first = writable && !mm_has_writable_fb(mm);
+    int r = mm_map_device(mm, va, len, pa, prot, writable ? VMA_FB_RW : VMA_DEVICE_RO);
+    if (!r && first) vt_graphics_get();
+    return r;
 }
 int mm_protect(struct mm *mm, uintptr_t va, size_t len, int prot) {
     if ((va & (PAGE_SIZE - 1)) || va >= USER_TOP || len > USER_TOP - va ||
@@ -102,9 +114,11 @@ int mm_unmap(struct mm *mm, uintptr_t va, size_t len) {
         else if (s > v->start && e < v->end) slots++;
     }
     if (slots > NVMA) return -ENOMEM;
+    int removed_fb = 0;
     for (int i = 0; i < mm->nvma; i++) {
         struct vma *v = &mm->vma[i];
         if (v->end <= s || v->start >= e) continue;
+        if (v->dev == VMA_FB_RW) removed_fb = 1;
         uintptr_t start = s > v->start ? s : v->start;
         uintptr_t end = e < v->end ? e : v->end;
         for (uintptr_t a = start; a < end; a += PAGE_SIZE) {
@@ -119,6 +133,7 @@ int mm_unmap(struct mm *mm, uintptr_t va, size_t len) {
             v->end = s;
         }
     }
+    if (removed_fb && !mm_has_writable_fb(mm)) vt_graphics_put();
     return 0;
 }
 void mm_free(struct mm *mm) {
@@ -129,6 +144,8 @@ void mm_free(struct mm *mm) {
             if (pa && !mm->vma[i].dev) pmm_free(pa);
         }
     arch_aspace_free(mm->root);
+    if (mm_has_writable_fb(mm)) vt_graphics_put();
+    vt_graphics_mm_exit(mm);
     memset(mm, 0, sizeof *mm);
 }
 static int mm_access(struct mm *mm, uintptr_t va, size_t len, int prot) {
@@ -852,12 +869,14 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     const struct ehdr *eh = (const void *)img;
     if (!elf_header_ok(eh, sz) || (eh->type != ET_EXEC && eh->type != ET_DYN)) return -ENOEXEC;
 
-    struct mm nm; memset(&nm, 0, sizeof nm);
-    nm.root = arch_aspace_new();
-    if (!nm.root) return -ENOMEM;
+    struct mm *nm = kmalloc(sizeof *nm);
+    if (!nm) return -ENOMEM;
+    memset(nm, 0, sizeof *nm);
+    nm->root = arch_aspace_new();
+    if (!nm->root) { kfree(nm); return -ENOMEM; }
     uintptr_t bias = eh->type == ET_DYN ? PIE_BASE : 0;
     uintptr_t hi = 0, phdr_va = 0, interp_base = 0;
-    if ((r = load_segments(&nm, img, sz, eh, bias, &hi, &phdr_va))) goto fail;
+    if ((r = load_segments(nm, img, sz, eh, bias, &hi, &phdr_va))) goto fail;
     uintptr_t entry = eh->entry + bias;
     for (int i = 0; i < eh->phnum; i++) {                /* PT_INTERP: start in the dynamic loader instead */
         const struct phdr *ph = (const void *)(img + eh->phoff + i * sizeof *ph);
@@ -870,15 +889,15 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
         char ipath[PATH_MAX];
         memcpy(ipath, img + ph->offset, ph->filesz);
         if (strlen(ipath) != ph->filesz - 1) { r = -ENOEXEC; goto fail; }
-        if ((r = load_interp(&nm, ipath, &entry))) goto fail;
+        if ((r = load_interp(nm, ipath, &entry))) goto fail;
         interp_base = INTERP_BASE;
     }
-    if ((r = mm_map(&nm, USER_STACK_TOP - STACK_SIZE, STACK_SIZE))) goto fail;
-    nm.brk_start = nm.brk_end = PGUP(hi);
-    nm.mmap_next = MMAP_BASE;
+    if ((r = mm_map(nm, USER_STACK_TOP - STACK_SIZE, STACK_SIZE))) goto fail;
+    nm->brk_start = nm->brk_end = PGUP(hi);
+    nm->mmap_next = MMAP_BASE;
     uint64_t placement;
     kernel_random_fill(&placement, sizeof placement);
-    nm.mmap_next += (placement & 0xffff) * PAGE_SIZE;
+    nm->mmap_next += (placement & 0xffff) * PAGE_SIZE;
 
     int argc = 0, envc = 0; size_t S = 0;
     while (argv && argv[argc]) S += strlen(argv[argc++]) + 1;
@@ -911,13 +930,12 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
         {AT_CLKTCK, HZ}, {AT_HWCAP, AUX_HWCAP}, {AT_NULL, 0},
     };
     for (int i = 0; i < naux; i++) { w[k++] = aux[i][0]; w[k++] = aux[i][1]; }
-    r = mm_copyout(&nm, sp, buf, total);
+    r = mm_copyout(nm, sp, buf, total);
     kfree(buf);
     if (r) goto fail;
 
-    struct mm *heap = kmalloc(sizeof *heap);
-    if (!heap) { r = -ENOMEM; goto fail; }
-    *heap = nm; heap->refs = 1;
+    struct mm *heap = nm;
+    heap->refs = 1;
     struct mm *old = p->mm;
     p->mm = heap;
     if (p == cur) arch_aspace_switch(heap->root);
@@ -942,7 +960,8 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     vfork_done(p);
     return 0;
 fail:
-    mm_free(&nm);
+    mm_free(nm);
+    kfree(nm);
     return r;
 }
 

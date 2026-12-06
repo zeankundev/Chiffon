@@ -24,6 +24,10 @@ void vt_write(int screen, int c);                /* feed one byte to a screen's 
 void vt_flush(void);                             /* paint the active screen's changed cells; timer tick */
 int  vt_size(int *cols, int *rows);              /* 0 when no display is attached */
 void vt_set_graphics(int on);                    /* 1: stop painting so a program can own the display */
+struct mm;
+void vt_graphics_mm_exit(struct mm *mm);          /* release explicit graphics mode on address space teardown */
+void vt_graphics_get(void);                      /* hold graphics mode for a framebuffer user */
+void vt_graphics_put(void);
 int  vt_graphics(void);
 void vt_clear(void);                             /* clear the active screen */
 int  vt_active(void);                            /* index of the screen on the display */

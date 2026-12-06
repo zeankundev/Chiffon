@@ -17,6 +17,8 @@
 static struct bootmem memory;
 static char cmdline_buf[256];
 static int com1_ok;                              /* a serial port answered at COM1; output is optional */
+static uintptr_t root_module;
+static size_t root_module_size;
 
 static const void *mb_pointer(uintptr_t start, size_t size) {
     if (!start || start >= BOOTMEM_LIMIT || size > BOOTMEM_LIMIT - start)
@@ -107,7 +109,15 @@ void board_early_init(uintptr_t mbi) {
         for (uint32_t i = 0; i < m[5]; i++, mods += 4) {
             if (mods[1] < mods[0]) panic("mem: invalid Multiboot module range");
             mb_reserve(mods[0], mods[1] - mods[0]);
-            if (mods[2]) mb_string(mods[2]);
+            if (mods[2]) {
+                const char *name = mb_string(mods[2]);
+                if (!strcmp(name, "chiffon-root")) {
+                    if (root_module || mods[1] == mods[0] || (mods[1] - mods[0]) % 512)
+                        panic("boot: invalid root module");
+                    root_module = mods[0];
+                    root_module_size = mods[1] - mods[0];
+                }
+            }
         }
     }
     if ((flags & (3u << 4)) == (3u << 4)) panic("mem: conflicting Multiboot symbol tables");
@@ -284,10 +294,27 @@ void board_poweroff(void) {
     arch_halt();
 }
 
-int board_blk_init(void) { return ata_init(); }
-uint64_t board_blk_sectors(void) { return ata_nsect; }
-int board_blk_read(uint64_t lba, void *buf, uint32_t n) { return ata_read(lba, buf, n); }
-int board_blk_write(uint64_t lba, const void *buf, uint32_t n) { return ata_write(lba, buf, n); }
+static int module_root_selected(void) {
+    const char *root = cmdline_get("root");
+    return root && !strcmp(root, "module");
+}
+int board_blk_init(void) {
+    if (!module_root_selected()) return ata_init();
+    if (!root_module) { kprintf("root: boot module missing\n"); return -1; }
+    kprintf("root: using read-only boot module (%lu KiB)\n", (unsigned long)(root_module_size / 1024));
+    return 0;
+}
+uint64_t board_blk_sectors(void) { return module_root_selected() ? root_module_size / 512 : ata_nsect; }
+int board_blk_read(uint64_t lba, void *buf, uint32_t n) {
+    if (!module_root_selected()) return ata_read(lba, buf, n);
+    uint64_t sectors = root_module_size / 512;
+    if (!root_module || lba > sectors || n > sectors - lba) return -1;
+    memcpy(buf, (const uint8_t *)P2V(root_module) + lba * 512, (size_t)n * 512);
+    return 0;
+}
+int board_blk_write(uint64_t lba, const void *buf, uint32_t n) {
+    return module_root_selected() ? -1 : ata_write(lba, buf, n);
+}
 
 int board_net_probe(void) {
     /* Network device discovery and initialization happens via drivers/x86_64/virtio_net.c.

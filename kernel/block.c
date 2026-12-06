@@ -21,7 +21,13 @@ static int try_volume(uint64_t base, uint64_t limit, uint64_t occupied_end, cons
         if (r == 0) {
             kprintf("[block] found volume %s: %s filesystem\n", what, drivers[i]->name);
             vfs_mark_base();
-            persist_attach_fs(occupied_end > end ? occupied_end : end, id);
+#if ARCH_X86_64 || ARCH_X86
+            const char *root = cmdline_get("root");
+            if (root && !strcmp(root, "module"))
+                kprintf("[persist] live root is volatile\n");
+            else
+#endif
+                persist_attach_fs(occupied_end > end ? occupied_end : end, id);
         }
         return r;
     }

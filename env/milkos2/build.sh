@@ -16,6 +16,10 @@ WORK=${WORK:-$(mktemp -d)}
 CHIFFON_CODENAME=${CHIFFON_CODENAME:-}   # optional build-time fallback
 X11_STAGE=${X11_STAGE:-$HOME/milkos2-userland/x11/stage}
 CHIFFON_X11=${CHIFFON_X11:-0}
+if [ "$CHIFFON_X11" = 1 ]; then
+    # Desktop applications and a scalable font for GTK/fontconfig clients.
+    CHIFFON_PACKAGES="$CHIFFON_PACKAGES pcmanfm feh xcalc font-dejavu shared-mime-info"
+fi
 
 . "$REPO/tools/rootfs-https.sh"
 
@@ -423,6 +427,25 @@ if [ "${CHIFFON_X11:-0}" = 1 ]; then
     fi
     [ -x "$BRIDGE" ] || { echo "build.sh: xinput-bridge was not produced at $BRIDGE" >&2; exit 1; }
     python3 "$REPO/tools/x11/stage.py" "$ROOT" "$X11_STAGE" "$BRIDGE"
+    mkdir -p "$ROOT/etc/xdg"
+    cat > "$ROOT/etc/xdg/mimeapps.list" <<'EOF'
+[Default Applications]
+image/png=feh.desktop
+image/jpeg=feh.desktop
+image/gif=feh.desktop
+image/bmp=feh.desktop
+image/webp=feh.desktop
+EOF
+    # Supply an association even if the distribution's feh package omits one.
+    mkdir -p "$ROOT/usr/share/applications"
+    cat > "$ROOT/usr/share/applications/feh.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Image Viewer
+Exec=feh -- %F
+MimeType=image/png;image/jpeg;image/gif;image/bmp;image/webp;
+NoDisplay=false
+EOF
     cat > "$ROOT/usr/bin/startx" <<'EOS'
 #!/bin/sh
 set -eu

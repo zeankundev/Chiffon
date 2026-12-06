@@ -4,8 +4,8 @@
 # using GRUB's Multiboot 1 command.
 set -eu
 
-if [ "$#" -lt 2 ] || [ "$#" -gt 4 ]; then
-    echo "usage: $0 KERNEL_ELF OUTPUT_ISO [x86|x86_64] [auto|initramfs]" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 5 ]; then
+    echo "usage: $0 KERNEL_ELF OUTPUT_ISO [x86|x86_64] [auto|initramfs|module] [ROOT_IMAGE]" >&2
     exit 2
 fi
 
@@ -13,6 +13,7 @@ kernel=$1
 output=$2
 arch=${3:-x86_64}
 root=${4:-initramfs}
+root_image=${5:-}
 grub_mkrescue=${GRUB_MKRESCUE:-grub-mkrescue}
 
 case "$arch" in
@@ -20,7 +21,7 @@ case "$arch" in
     *) echo "error: unsupported ISO architecture: $arch" >&2; exit 2 ;;
 esac
 case "$root" in
-    auto|initramfs) ;;
+    auto|initramfs|module) ;;
     *) echo "error: unsupported root selection: $root" >&2; exit 2 ;;
 esac
 
@@ -37,6 +38,10 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/chiffon-iso.XXXXXX")
 trap 'rm -rf "$stage"' EXIT HUP INT TERM
 mkdir -p "$stage/boot/grub" "$(dirname "$output")"
 cp "$kernel" "$stage/boot/chiffon.elf"
+if [ "$root" = module ]; then
+    [ -f "$root_image" ] || { echo "error: root image not found: $root_image" >&2; exit 1; }
+    cp "$root_image" "$stage/boot/root.ext4"
+fi
 
 cat > "$stage/boot/grub/grub.cfg" <<EOF
 set timeout=0
@@ -83,6 +88,11 @@ EOF
 fi
 cat >> "$stage/boot/grub/grub.cfg" <<EOF
     multiboot /boot/chiffon.elf root=$root
+EOF
+if [ "$root" = module ]; then
+    echo '    module /boot/root.ext4 chiffon-root' >> "$stage/boot/grub/grub.cfg"
+fi
+cat >> "$stage/boot/grub/grub.cfg" <<EOF
     boot
 }
 EOF

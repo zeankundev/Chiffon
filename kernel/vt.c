@@ -22,7 +22,11 @@ static const struct vt_display *disp;
 static struct vt screens[VT_SCREENS];
 static int cols = 80, rows = 25;
 static int active;                               /* screen shown on the display */
-static int graphics;                             /* display owned by a program: do not paint */
+static struct mm *graphics_owner;                /* explicit KDSETMODE or console IPC request */
+static unsigned graphics_users;                  /* framebuffer mappings and writers */
+static int painted_cursor = -1;
+static uint16_t cursor_under;
+static int redraw_background;
 
 #define CELL(v, x, y) ((v)->cells[(y) * cols + (x)])
 
@@ -179,12 +183,18 @@ void vt_write(int screen, int c) {
 }
 
 void vt_flush(void) {
-    if (!disp || graphics) return;
+    if (!disp || vt_graphics()) return;
+    if (redraw_background) {
+        redraw_background = 0;
+        if (disp->redraw_all) disp->redraw_all();
+    }
     struct vt *v = &screens[active];
     int phase = v->cursor_on ? (int)((ticks / (HZ / 2)) & 1) : 2;
     if (!v->dirty && !v->force_all && phase == v->last_phase) return;
     v->last_phase = phase; v->dirty = 0;
     int cur_i = v->cy * cols + v->cx;
+    painted_cursor = phase == 0 ? cur_i : -1;
+    cursor_under = v->cells[cur_i];
     for (int i = 0; i < rows * cols; i++) {
         uint16_t want = v->cells[i];
         if (i == cur_i && phase == 0) want = (uint16_t)(((want & 0x0F00) << 4) | ((want & 0xF000) >> 4) | (want & 0xFF));
@@ -216,18 +226,43 @@ int vt_attach(const struct vt_display *d) {
     return 0;
 }
 int vt_size(int *c, int *r) { if (!disp) return 0; *c = cols; *r = rows; return 1; }
-int vt_graphics(void) { return graphics; }
+int vt_graphics(void) { return graphics_owner || graphics_users; }
 int vt_active(void) { return active; }
 
-void vt_set_graphics(int on) {
-    on = !!on;
-    if (on == graphics || !disp) return;
-    graphics = on;
-    if (!on) {
-        if (disp->redraw_all) disp->redraw_all();
+static void graphics_changed(int was_graphics) {
+    int graphics = vt_graphics();
+    if (!disp || was_graphics == graphics) return;
+    if (graphics) {
+        if (painted_cursor >= 0) {
+            disp->draw(painted_cursor % cols, painted_cursor / cols, cursor_under);
+            painted_cursor = -1;
+            console_flush();                       /* publish the erased cell before returning to the client */
+        }
+    } else {
+        redraw_background = 1;
         screens[active].force_all = 1;
-        screens[active].dirty = 1;
     }
+}
+
+void vt_set_graphics(int on) {
+    int was_graphics = vt_graphics();
+    graphics_owner = on && cur ? cur->mm : 0;
+    graphics_changed(was_graphics);
+}
+
+void vt_graphics_mm_exit(struct mm *mm) {
+    if (graphics_owner == mm) vt_set_graphics(0);
+}
+
+void vt_graphics_get(void) {
+    int was_graphics = vt_graphics();
+    graphics_users++;
+    graphics_changed(was_graphics);
+}
+
+void vt_graphics_put(void) {
+    graphics_users--;
+    graphics_changed(1);
 }
 
 void vt_switch(int screen) {

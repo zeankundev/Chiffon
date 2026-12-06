@@ -63,6 +63,23 @@ int main(int argc, char **argv, char **envp) {
         return fail("child exit status");
     if (data[0] != 42) return fail("private mapping after fork");
     if (chiffon_munmap(page, PAGE_BYTES) != 0) return fail("munmap");
+
+    /* Desktop applications need many disjoint mappings for shared libraries.
+     * Split one allocation into 96 live regions and verify their contents. */
+    enum { REGIONS = 96 };
+    long many = chiffon_mmap(0, 2 * REGIONS * PAGE_BYTES, rw, flags, -1, 0);
+    if (many <= 0) return fail("many mappings allocation");
+    for (int i = 0; i < REGIONS; i++) {
+        volatile unsigned char *p = (void *)(many + 2 * i * PAGE_BYTES);
+        *p = (unsigned char)i;
+        if (chiffon_munmap((void *)((long)p + PAGE_BYTES), PAGE_BYTES) != 0)
+            return fail("many mappings split");
+    }
+    for (int i = 0; i < REGIONS; i++) {
+        volatile unsigned char *p = (void *)(many + 2 * i * PAGE_BYTES);
+        if (*p != (unsigned char)i) return fail("many mappings contents");
+        if (chiffon_munmap((void *)p, PAGE_BYTES) != 0) return fail("many mappings cleanup");
+    }
     chiffon_puts("PASS vm-probe\n");
     return 0;
 }

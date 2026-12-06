@@ -35,6 +35,9 @@ endif
 ifeq ($(filter $(FS),ext2 ext3 ext4 initramfs),)
   $(error FS must be ext2, ext3, ext4 or initramfs (got '$(FS)'))
 endif
+ifeq ($(ENV):$(FS),milkos2:initramfs)
+  $(error milkOS 2 requires a disk root filesystem; use FS=ext4)
+endif
 
 # ---- board: custom (env/<ENV>/device/<DEVICE>) wins over built-in (device/<ARCH>/<DEVICE>) ----
 BOARD_ARCH := $(if $(filter x86,$(ARCH)),x86_64,$(ARCH))
@@ -107,7 +110,7 @@ KERNEL := $(B)/chiffon.$(KEXT)
 DISKIMG := $(if $(filter initramfs,$(FS)),,$(B)/disk.img)
 DISK    := $(DISKIMG)
 DISKARGS = $(if $(DISK),$(DISKARGS_FMT))
-ISO := $(B)/chiffon-$(ARCH).iso
+ISO := $(B)/chiffon-$(ENV)-$(ARCH).iso
 
 DRIVER_ARCH := $(if $(filter x86,$(ARCH)),x86_64,$(ARCH))
 ARCH_SHARED := $(if $(filter x86,$(ARCH)),arch/x86_64/cpuid.c)
@@ -219,7 +222,7 @@ $(B)/rootfs.stamp: tools/rootfs-https.sh $(B)/busybox-inputs.stamp $(wildcard $(
 endif
 ifeq ($(ENV),milkos2)
 ifeq ($(CHIFFON_X11),1)
-$(B)/rootfs.stamp: tools/x11/stage.py tools/x11/fbdev.conf userland/xinput-bridge.c
+$(B)/rootfs.stamp: tools/x11/stage.py tools/x11/fbdev.conf tools/x11/image-viewer.sh userland/xinput-bridge.c
 ifeq ($(wildcard $(B)/rootfs/usr/bin/startx),)
 $(B)/rootfs.stamp: FORCE
 endif
@@ -253,14 +256,20 @@ run-gfx: all
 	@$(if $(QEMU_GFX_CMD),,$(error Board '$(DEVICE)' has no QEMU_GFX_CMD in $(BOARD_DIR)/board.mk))
 	$(QEMU_GFX_CMD) $(if $(CMDLINE),-append "$(CMDLINE)")
 
-# A BIOS El Torito ISO.  It is always built from an initramfs image so it is
-# self-contained rather than depending on the normal ATA/virtio disk image.
+# milkOS 2 carries its root filesystem as a separate Multiboot module inside
+# the ISO; its kernel initramfs stays empty. Other ISOs use their initramfs.
 iso:
 	@if [ "$(ARCH)" != "x86_64" ] && [ "$(ARCH)" != "x86" ]; then echo "error: ISO boot is currently supported only for x86 targets" >&2; exit 2; fi
-	@$(MAKE) --no-print-directory ENV=$(ENV) ARCH=$(ARCH) DEVICE=$(DEVICE) FS=initramfs BUILD=$(BUILD) iso-image
+	@$(MAKE) --no-print-directory ENV=$(ENV) ARCH=$(ARCH) DEVICE=$(DEVICE) FS=$(if $(filter milkos2,$(ENV)),ext4,initramfs) BUILD=$(BUILD) iso-image
 
-$(ISO): $(KERNEL) $(B)/config.stamp tools/mkiso.sh
-	sh tools/mkiso.sh "$(B)/chiffon.elf" "$@" "$(ARCH)" "$(if $(filter initramfs,$(FS)),initramfs,auto)"
+ifeq ($(ENV),milkos2)
+$(B)/iso-root.ext4: $(B)/rootfs.stamp tools/mkimage.sh
+	@test -f "$(B)/rootfs/etc/chiffon.ini" && test -e "$(B)/rootfs/bin/sh" || { echo "error: milkOS 2 rootfs lacks /etc/chiffon.ini or /bin/sh" >&2; exit 1; }
+	@used=$$(du -sk "$(B)/rootfs" | cut -f1); size=$$(( (used * 5 / 4 + 16384 + 1023) / 1024 )); \
+	  PERSIST_KB=0 sh tools/mkimage.sh -r "$(B)/rootfs" -o "$@" -f ext4 -l "$(ENV)" -s "$${size}M"
+endif
+$(ISO): $(KERNEL) $(B)/config.stamp tools/mkiso.sh $(if $(filter milkos2,$(ENV)),$(B)/iso-root.ext4)
+	sh tools/mkiso.sh "$(B)/chiffon.elf" "$@" "$(ARCH)" "$(if $(filter milkos2,$(ENV)),module,$(if $(filter initramfs,$(FS)),initramfs,auto))" $(if $(filter milkos2,$(ENV)),"$(B)/iso-root.ext4")
 
 iso-image: $(ISO)
 

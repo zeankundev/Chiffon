@@ -52,8 +52,10 @@ environment's `MUSL` and `OPENRC_STAGE` paths.
 ## Bootable x86 ISO
 
 `make iso ARCH=x86_64` or `make iso ARCH=x86` creates a BIOS El Torito image,
-loaded by GRUB via Multiboot 1. The selected environment is embedded as an
-initramfs. The 32-bit target requires a PAE- and NX-capable CPU and maps up to
+loaded by GRUB via Multiboot 1. Most environments are embedded as an
+initramfs. The milkOS 2 ISO carries its ext4 root as a boot module and uses a
+tiny embedded initramfs; see [the desktop guide](docs/milkos2-x11.md).
+The 32-bit target requires a PAE- and NX-capable CPU and maps up to
 1 GiB of physical RAM; it uses the project's 32-bit user-program ABI.
 
 The project is being used from Windows, but GRUB's ISO authoring tools are

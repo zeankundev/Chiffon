@@ -115,7 +115,7 @@ typedef long off_t;
 #else
 #define NPROC 64
 #define NOFILE 32
-#define NVMA 64
+#define NVMA 256                           /* shared libraries and desktop clients */
 #define KSTACK_SIZE 16384
 #define STACK_SIZE (128 * 1024)
 #define KLOG_SIZE 16384
@@ -181,7 +181,7 @@ void *krealloc(void *p, size_t n);
 
 enum { P_UNUSED, P_EMBRYO, P_RUNNABLE, P_RUNNING, P_SLEEPING, P_ZOMBIE };
 
-enum { VMA_RAM, VMA_DEVICE_RW, VMA_DEVICE_RO };
+enum { VMA_RAM, VMA_DEVICE_RW, VMA_DEVICE_RO, VMA_FB_RW };
 enum anon_kind { ANON_NONE, ANON_PRIVATE, ANON_SHARED };
 struct vma { uintptr_t start, end; int dev, noexec, anon; };   /* device pages are never freed to the PMM */
 struct mm {
@@ -304,8 +304,8 @@ int mm_map_anon(struct mm *mm, uintptr_t va, size_t len, int prot, int kind);
 int  mm_map(struct mm *mm, uintptr_t va, size_t len);
 int  mm_map_prot(struct mm *mm, uintptr_t va, size_t len, int prot);
 int  mm_map_noexec(struct mm *mm, uintptr_t va, size_t len, int prot);
-int  mm_map_dev(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa);   /* map device memory (e.g. /dev/fb0) */
-int  mm_map_dev_prot(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa, int prot, int writable);
+int  mm_map_dev(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa);
+int  mm_map_fb(struct mm *mm, uintptr_t va, size_t len, uintptr_t pa, int prot, int writable);
 int  mm_protect(struct mm *mm, uintptr_t va, size_t len, int prot);
 void mm_free(struct mm *mm);
 int  mm_unmap(struct mm *mm, uintptr_t va, size_t len);
@@ -372,7 +372,7 @@ extern const struct fs_driver ext_driver;
 enum { F_NODE = 1, F_PIPE_R, F_PIPE_W, F_SOCKET, F_EPOLL };
 struct pipe;
 struct socket;
-struct file { int type, refs, flags, pty_minor; struct node *node; size_t off; struct pipe *pipe; struct socket *sock; struct epoll *epoll; };
+struct file { int type, refs, flags, pty_minor, fb_writing; struct node *node; size_t off; struct pipe *pipe; struct socket *sock; struct epoll *epoll; };
 
 void vfs_init(void);
 struct vfs_mount_snapshot;
