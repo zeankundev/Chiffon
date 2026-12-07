@@ -11,8 +11,8 @@ typedef long ssize_t;
 typedef long off_t;
 
 #define HZ 100
-#define VERSION "0.6"
-#define VERNAME "salt"
+#define VERSION "0.7"
+#define VERNAME "ras"
 
 #define EPERM 1
 #define ENOENT 2
