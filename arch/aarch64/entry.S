@@ -30,6 +30,7 @@
     .text
     .globl trap_return
 trap_return:
+    bl   cputime_return
     bl   klock_leave                  /* the kernel is done: give the lock back before returning */
     ldr  x21, [sp, #248]
     ldp  x22, x23, [sp, #256]

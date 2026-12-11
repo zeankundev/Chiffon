@@ -16,6 +16,7 @@ struct prange { uintptr_t base; size_t first, n; };
 static struct prange pr[MAXPRANGES];
 static int npr;
 static size_t nframes, freec, hint;
+uint64_t pmm_allocated_pages, pmm_freed_pages;
 
 static inline void bset(size_t i) { bm[i >> 5] |= 1u << (i & 31); }
 static inline void bclr(size_t i) { bm[i >> 5] &= ~(1u << (i & 31)); }
@@ -75,6 +76,7 @@ uintptr_t pmm_alloc(void) {
         size_t i = (hint + n) % nframes;
         if (!btst(i)) {
             bset(i); freec--; hint = i + 1;
+            pmm_allocated_pages++;
             uintptr_t pa = frame_pa(i);
             memset(P2V(pa), 0, PAGE_SIZE);
             return pa;
@@ -104,6 +106,7 @@ void pmm_free(uintptr_t pa) {
     }
     if (extra_refs[i]) { extra_refs[i]--; return; }
     bclr((size_t)i); freec++;
+    pmm_freed_pages++;
 }
 size_t pmm_free_count(void) { return freec; }
 size_t pmm_total_count(void) { return nframes; }

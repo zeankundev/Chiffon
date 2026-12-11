@@ -723,6 +723,9 @@ void sock_close(struct socket *s) {
             wakeup(p);
         }
     }
+    /* A stream writer may be asleep on this receive queue.  Wake it before
+     * the socket slot can be recycled, so it can observe the disconnected peer. */
+    wakeup(s);
     sock_free_queues(s);
     s->used = 0;
 }
@@ -797,7 +800,8 @@ static long sock_send_core(struct file *f, const uint8_t *kbuf, size_t len, int 
         }
         size_t done = 0;
         while (done < len) {
-            if (!peer->used || peer->shut_rd) return done ? (long)done : -EPIPE;
+            if (s->un_peer != peer || !peer->used || peer->shut_rd)
+                return done ? (long)done : -EPIPE;
             size_t took = sock_rxbuf_push(peer, kbuf + done, len - done);
             done += took;
             if (done == len) break;
@@ -1193,6 +1197,9 @@ long sock_sendmsg(struct file *f, uintptr_t umsg, int flags) {
     struct msghdr msg;
     memcpy(&msg, (const void *)umsg, sizeof msg);
     if (msg.msg_iovlen > 1024) return -EINVAL;
+    /* Ancillary data is not implemented. Never deliver payload while silently
+     * dropping SCM_RIGHTS or any other control message. */
+    if (msg.msg_controllen) return -EOPNOTSUPP;
 
     struct sockaddr_storage dst;
     memset(&dst, 0, sizeof dst);

@@ -51,6 +51,11 @@ uint64_t clock_realtime_seconds(void) {
     return clock_realtime_us() / 1000000;
 }
 
+uint64_t clock_boot_seconds(void) {
+    uint64_t elapsed = realtime_ticks * (1000000UL / HZ);
+    return realtime_us > elapsed ? (realtime_us - elapsed) / 1000000 : 0;
+}
+
 static struct file *getfd(long fd) { return (fd < 0 || fd >= NOFILE) ? 0 : cur->ft->f[fd]; }
 static int fd_install(struct file *f, int minfd, int cloexec) {
     for (int i = minfd; i < NOFILE; i++)
@@ -138,6 +143,15 @@ static long __attribute__((unused)) stat_path_u(uintptr_t up, int follow, uintpt
 /* ---- io ---- */
 /* File operations may sleep while another thread changes the user's mappings. */
 static long user_io(struct file *f, uintptr_t buf, size_t n, int wr) {
+    if (f->type == F_EVENTFD) {
+        if (n < sizeof(uint64_t)) return -EINVAL;
+        n = sizeof(uint64_t);
+    }
+    if (f->type == F_NODE && f->node->proc_kind) {
+        int access = f->flags & O_ACCMODE;
+        if ((f->flags & O_PATH) || (wr ? !access : access == 1)) return -EBADF;
+        if (wr && f->node->proc_kind == PROCFS_TRIGGER && n > PAGE_SIZE) return -E2BIG;
+    }
     if (!(wr ? uok(buf, n) : uwok(buf, n))) return -EFAULT;
     if (!n) return 0;
     size_t cap = n < PAGE_SIZE ? n : PAGE_SIZE;
@@ -174,6 +188,7 @@ static long sys_sendfile(long out_fd, long in_fd, uintptr_t uoff, size_t count) 
     struct file *in = getfd(in_fd), *out = getfd(out_fd);
     if (!in || !out) return -EBADF;
     if (in->type != F_NODE || S_ISDIR(in->node->mode)) return -EINVAL;   /* input must be a regular file */
+    if (out->type == F_NODE && out->node->proc_kind == PROCFS_TRIGGER) return -EINVAL;
     uint64_t start = 0;
     if (uoff) {
         if (!uwok(uoff, sizeof start)) return -EFAULT;
@@ -200,8 +215,6 @@ static long sys_sendfile(long out_fd, long in_fd, uintptr_t uoff, size_t count) 
         done += (size_t)w;
         if (w < r) break;
     }
-    file_close(in); file_close(out);
-    kfree(tmp);
     if (uoff) {
         uint64_t next = start + done;
         memcpy((void *)uoff, &next, sizeof next);
@@ -209,6 +222,8 @@ static long sys_sendfile(long out_fd, long in_fd, uintptr_t uoff, size_t count) 
     } else {
         in->off = saved + done;
     }
+    file_close(in); file_close(out);
+    kfree(tmp);
     if (done) return (long)done;
     return err;
 }
@@ -296,10 +311,18 @@ static long sys_iov(long fd, uintptr_t uiov, long cnt, int wr) {
 static long sys_lseek(long fd, long off, int whence) {
     struct file *f = getfd(fd);
     if (!f) return -EBADF;
+    if (f->flags & O_PATH) return -EBADF;
     if (f->type != F_NODE || (f->node->dev && f->node->dev != DEV_FB)) return -ESPIPE;
+    if (f->node->proc_kind == PROCFS_TRIGGER) return -ESPIPE;
+    if (f->node->proc_kind && !S_ISDIR(f->node->mode) && whence == 2) return -EINVAL;
     long base = whence == 0 ? 0 : whence == 1 ? (long)f->off : whence == 2 ? (long)f->node->size : -1;
     if (base < 0 || off < -base || off > __LONG_MAX__ - base) return -EINVAL;
     f->off = base + off;
+    if (!f->off && f->proc_data) {
+        kfree(f->proc_data);
+        f->proc_data = 0;
+        f->proc_size = 0;
+    }
     return f->off;
 }
 static long sys_openat(long dirfd, uintptr_t upathp, int flags, int mode) {
@@ -358,6 +381,20 @@ static long sys_pipe2(uintptr_t ufds, int flags) {
     ((int *)ufds)[0] = a; ((int *)ufds)[1] = b;
     return 0;
 }
+static long sys_eventfd(unsigned int initial, int flags) {
+    if (flags & ~(1 | O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
+    struct file *f = kmalloc(sizeof *f);
+    if (!f) return -ENOMEM;
+    memset(f, 0, sizeof *f);
+    f->type = F_EVENTFD;
+    f->refs = 1;
+    f->flags = 2 | (flags & O_NONBLOCK); /* O_RDWR */
+    f->eventfd_count = initial;
+    f->eventfd_semaphore = !!(flags & 1);
+    int fd = fd_install(f, 0, flags & O_CLOEXEC);
+    if (fd < 0) file_close(f);
+    return fd;
+}
 static long sys_ioctl(long fd, unsigned long cmd, uintptr_t arg) {
     struct file *f = getfd(fd);
     if (!f) return -EBADF;
@@ -384,7 +421,7 @@ static int ro_parent(const char *abs) {
     if (!s) return 0;
     if (s == par) par[1] = 0; else *s = 0;
     struct node *p = node_find(par);
-    return p && p->readonly;
+    return p && vfs_readonly(p);
 }
 
 /* ---- namespace ---- */
@@ -410,12 +447,14 @@ static long sys_chdir(uintptr_t up) {
     if ((r = vfs_resolve(p, 1, abs))) return r;
     return change_directory(node_find(abs));
 }
-static long sys_access(long dirfd, uintptr_t up) {
+static long sys_access(long dirfd, uintptr_t up, int mode) {
     char p[PATH_MAX], abs[PATH_MAX];
     int r = upathat(dirfd, up, p);
     if (r) return r;
     if ((r = vfs_resolve(p, 1, abs))) return r;
-    return node_find(abs) ? 0 : -ENOENT;
+    struct node *n = node_find(abs);
+    if (!n) return -ENOENT;
+    return n->proc_kind ? vfs_proc_access(n, mode) : 0;
 }
 static long sys_readlink(long dirfd, uintptr_t up, uintptr_t buf, size_t sz) {
     char p[PATH_MAX], abs[PATH_MAX];
@@ -424,16 +463,12 @@ static long sys_readlink(long dirfd, uintptr_t up, uintptr_t buf, size_t sz) {
     if ((r = vfs_resolve(p, 0, abs))) return r;
     struct node *n = node_find(abs);
     if (!n) return -ENOENT;
-    if (!S_ISLNK(n->mode)) return -EINVAL;
-    if (!uwok(buf, sz)) return -EFAULT;
-    char pid[24];
-    const void *target = n->data;
-    size_t len = n->size;
-    if (!strcmp(abs, "/proc/self")) {
-        len = ksnprintf(pid, sizeof pid, "%d", cur->tgid);
-        target = pid;
-    }
-    size_t l = len < sz ? len : sz;
+    if (!sz) return -EINVAL;
+    char target[PATH_MAX];
+    r = vfs_readlink(n, target);
+    if (r < 0) return r;
+    size_t l = (size_t)r < sz ? (size_t)r : sz;
+    if (!uwok(buf, l)) return -EFAULT;
     memcpy((void *)buf, target, l);
     return l;
 }
@@ -471,7 +506,7 @@ static long sys_unlink(long dirfd, uintptr_t up, int rmdir) {
     struct node *n = node_find(abs);
     if (!n || !strcmp(abs, "/")) return n ? -EPERM : -ENOENT;
     if (vfs_is_mountpoint(n)) return -EBUSY;
-    if (n->readonly || ro_parent(abs)) return -EROFS;
+    if (vfs_readonly(n) || ro_parent(abs)) return -EROFS;
     if (S_ISDIR(n->mode)) {
         if (!rmdir) return -EISDIR;
         if (!node_is_empty_dir(n)) return -ENOTEMPTY;
@@ -490,7 +525,7 @@ static long sys_rename(long fromfd, uintptr_t a, long tofd, uintptr_t b) {
     size_t qlen = strlen(q);
     if (qlen && q[qlen - 1] == '/' && !node_find(y) &&
         (!src || !S_ISDIR(src->mode))) return -ENOENT;
-    if ((src && src->readonly) || ro_parent(x) || ro_parent(y)) return -EROFS;
+    if ((src && vfs_readonly(src)) || ro_parent(x) || ro_parent(y)) return -EROFS;
     return vfs_rename(x, y);
 }
 static long sys_symlink(uintptr_t target, long dirfd, uintptr_t linkp) {
@@ -504,7 +539,7 @@ static long sys_symlink(uintptr_t target, long dirfd, uintptr_t linkp) {
     return vfs_symlink(t, abs);
 }
 static long chmod_node(struct node *n, int mode) {
-    if (n->readonly) return -EROFS;
+    if (vfs_readonly(n)) return -EROFS;
     n->mode = (n->mode & S_IFMT) | (mode & 07777);
     persist_chmod(n);
     return 0;
@@ -546,6 +581,7 @@ static long sys_mmap(uintptr_t addr, size_t len, int prot, int flags, long fd, l
     if (!(flags & 0x20)) {
         f = getfd(fd);
         if (!f || f->type != F_NODE || (f->flags & O_PATH)) return -EBADF;
+        if (f->node->proc_kind) return -ENODEV;
         if (off < 0 || (off & (PAGE_SIZE - 1))) return -EINVAL;
     }
     int noexec = f && vfs_noexec(f->node);
@@ -616,6 +652,43 @@ out:
     return result;
 }
 
+/* Reuse released mmap space instead of exhausting the monotonically growing hint. */
+static long sys_munmap(uintptr_t addr, size_t len) {
+    struct mm *m = cur->mm;
+    int r = mm_unmap(m, addr, len);
+    if (!r && addr >= MMAP_BASE && addr < m->mmap_next)
+        m->mmap_next = addr;
+    return r;
+}
+
+/* MADV_DONTNEED resets private anonymous contents; pages remain resident. */
+static long sys_madvise(uintptr_t addr, size_t len, int advice) {
+    struct mm *m = cur->mm;
+    if ((addr & (PAGE_SIZE - 1)) || addr >= USER_TOP || len > USER_TOP - addr)
+        return -EINVAL;
+    if (advice < 0 || advice > 4) return -EINVAL;
+    if (!len) return 0;
+    uintptr_t end = (addr + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    for (uintptr_t a = addr; a < end; a += PAGE_SIZE) {
+        const struct vma *v = 0;
+        for (int i = 0; i < m->nvma; i++)
+            if (m->vma[i].start <= a && a < m->vma[i].end) { v = &m->vma[i]; break; }
+        if (!v || !arch_translate(m->root, a)) return -ENOMEM;
+        if (advice == 4 && (v->dev != VMA_RAM || v->anon != ANON_PRIVATE))
+            return -EOPNOTSUPP;
+    }
+    if (advice == 4) {
+        for (uintptr_t a = addr; a < end; a += PAGE_SIZE) {
+            uintptr_t pa = arch_translate(m->root, a);
+            memset(P2V(pa), 0, PAGE_SIZE);
+            if (arch_page_prot(m->root, a) & VM_EXEC)
+                arch_sync_icache(P2V(pa), PAGE_SIZE);
+        }
+    }
+    /* NORMAL, RANDOM, SEQUENTIAL and WILLNEED are optional access hints. */
+    return 0;
+}
+
 static long sys_mremap(uintptr_t addr, size_t old, size_t size, unsigned long flags) {
     struct mm *m = cur->mm;
     if ((flags & ~1ul) || (addr & (PAGE_SIZE - 1)) || addr >= USER_TOP ||
@@ -630,7 +703,7 @@ static long sys_mremap(uintptr_t addr, size_t old, size_t size, unsigned long fl
     if (i == m->nvma) return -EFAULT;
     if (size == old) return addr;
     if (size < old) {
-        int r = mm_unmap(m, addr + size, old - size);
+        int r = sys_munmap(addr + size, old - size);
         return r ? (long)r : (long)addr;
     }
     int prot = arch_page_prot(m->root, addr);
@@ -647,7 +720,7 @@ static long sys_mremap(uintptr_t addr, size_t old, size_t size, unsigned long fl
     if (dst < 0) return dst;
     for (size_t off = 0; off < old; off += PAGE_SIZE)
         mm_load_bytes(m, dst + off, P2V(arch_translate(m->root, addr + off)), PAGE_SIZE);
-    int r = mm_unmap(m, addr, old);
+    int r = sys_munmap(addr, old);
     if (r) { mm_unmap(m, dst, size); return r; }
     return dst;
 }
@@ -825,6 +898,10 @@ static long sys_sigprocmask(int how, uintptr_t set, uintptr_t old, size_t size) 
 }
 
 // Stub here: glibc aint starting if kernel is old af
+const char *kernel_hostname(void) {
+    return hostname_set ? hostname : cfg_get("system", "hostname", "chiffon");
+}
+
 static long sys_uname(uintptr_t u) {
     if (!uwok(u, 390)) return -EFAULT;
 
@@ -832,7 +909,7 @@ static long sys_uname(uintptr_t u) {
     memset(b, 0, 390);
 
     strlcpy(b, "Chiffon", 65);
-    strlcpy(b + 65, hostname_set ? hostname : cfg_get("system", "hostname", "chiffon"), 65);
+    strlcpy(b + 65, kernel_hostname(), 65);
 
     strlcpy(b + 130, VERSION, 65);
     strlcpy(b + 130 + strlen(b + 130), "-", 65 - strlen(b + 130));
@@ -1108,7 +1185,7 @@ static long sys_truncate(uintptr_t up, long length) {
     if ((r = vfs_resolve(p, 1, abs))) return r;
     struct node* n = node_find(abs);
     if (!n) return -ENOENT;
-    if (n->readonly || ro_parent(abs)) return -EROFS;
+    if (vfs_readonly(n) || ro_parent(abs)) return -EROFS;
     if (length < 0) return -EINVAL;
     return vfs_truncate(n, length);
 }
@@ -1118,7 +1195,7 @@ static long sys_link_common(const char* abs_o, const char* abs_n) {
     if (!src) return -ENOENT;
     if (node_find(abs_n)) return -EEXIST;
     if (!vfs_same_mount(src, abs_n)) return -EXDEV;
-    if (src->readonly || ro_parent(abs_n)) return -EROFS;
+    if (vfs_readonly(src) || ro_parent(abs_n)) return -EROFS;
     if (S_ISDIR(src->mode)) return -EPERM;
     struct node* n = node_create(abs_n, src->mode);
     if (!n) return -ENOMEM;
@@ -1152,7 +1229,7 @@ static long sys_chown(uintptr_t up, uint32_t uid, uint32_t gid) {
     if ((r = vfs_resolve(p, 1, abs))) return r;
     struct node* n = node_find(abs);
     if (!n) return -ENOENT;
-    if (n->readonly || ro_parent(abs)) return -EROFS;
+    if (vfs_readonly(n) || ro_parent(abs)) return -EROFS;
     return 0;
 }
 
@@ -1163,7 +1240,7 @@ static long sys_lchown(uintptr_t up, uint32_t uid, uint32_t gid) {
     if ((r = vfs_resolve(p, 0, abs))) return r;
     struct node* n = node_find(abs);
     if (!n) return -ENOENT;
-    if (n->readonly || ro_parent(abs)) return -EROFS;
+    if (vfs_readonly(n) || ro_parent(abs)) return -EROFS;
     return 0;
 }
 
@@ -1171,7 +1248,7 @@ static long sys_fchown(long fd, uint32_t uid, uint32_t gid) {
     struct file* f = getfd(fd);
     if (!f) return -EBADF;
     if (f->type != F_NODE) return -EINVAL;
-    if (f->node->readonly) return -EROFS;
+    if (vfs_readonly(f->node)) return -EROFS;
     return 0;
 }
 
@@ -1182,7 +1259,7 @@ static long sys_fchownat(long dirfd, uintptr_t up, uint32_t uid, uint32_t gid, i
     if ((r = vfs_resolve(p, !(flags & AT_SYMLINK_NOFOLLOW), abs))) return r;
     struct node* n = node_find(abs);
     if (!n) return -ENOENT;
-    if (n->readonly || ro_parent(abs)) return -EROFS;
+    if (vfs_readonly(n) || ro_parent(abs)) return -EROFS;
     return 0;
 }
 
@@ -1239,7 +1316,7 @@ static long sys_utimensat(long dirfd, uintptr_t up, uintptr_t utimes, int flags)
         if (ts[3] == omit) return 0;
         if (ts[3] != now) mtime = ts[2];
     }
-    if (n->readonly) return -EROFS;
+    if (vfs_readonly(n)) return -EROFS;
     n->mtime = mtime;
     persist_chmod(n);
     return 0;
@@ -1330,14 +1407,14 @@ static long sys_setfsuid(uint32_t uid) {
 
     /* Allow setting if it matches permitted criteria or if running as root (uid 0) */
     /* For compatibility, we accept any valid UID or check privileges */
-    cur->fsuid = uid;
+    if (uid != UINT32_MAX) cur->fsuid = uid;
 
     return (long)old_fsuid;
 }
 
 static long sys_setfsgid(uint32_t gid) {
     uint32_t old_fsgid = cur->fsgid;
-    cur->fsgid = gid;
+    if (gid != UINT32_MAX) cur->fsgid = gid;
     return (long)old_fsgid;
 }
 
@@ -1431,7 +1508,7 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
         if (r) return r;
         if (!p[0] && (a3 & AT_EMPTY_PATH)) { struct file *f = getfd(a0); return f ? stat_file(f, a2) : -EBADF; }
         return stat_path(p, !(a3 & AT_SYMLINK_NOFOLLOW), a2); }
-    case SYS_faccessat: return sys_access(a0, a1);
+    case SYS_faccessat: return sys_access(a0, a1, a2);
     case SYS_readlinkat: return sys_readlink(a0, a1, a2, a3);
     case SYS_mkdirat: return sys_mkdir(a0, a1, a2);
     case SYS_mknodat: return sys_mknodat(a0, a1, a2, a3);
@@ -1440,6 +1517,10 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_dup3: if (a0 == a1) return -EINVAL; return sys_dup2(a0, a1, a2 & O_CLOEXEC);
     case SYS_fcntl: return sys_fcntl(a0, a1, a2);
     case SYS_pipe2: return sys_pipe2(a0, a1);
+    case SYS_eventfd2: return sys_eventfd((unsigned int)a0, a1);
+#ifdef SYS_eventfd
+    case SYS_eventfd: return sys_eventfd((unsigned int)a0, 0);
+#endif
     case SYS_ioctl: return sys_ioctl(a0, a1, a2);
     case SYS_getdents64: { struct file *f = getfd(a0); if (!f) return -EBADF; if (!uwok(a1, a2)) return -EFAULT; return file_getdents(f, (void *)a1, a2); }
     case SYS_getcwd: return sys_getcwd(a0, a1);
@@ -1482,9 +1563,9 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
 
     case SYS_brk: return sys_brk(a0);
     case SYS_mmap: return sys_mmap(a0, a1, a2, a3, a4, a5);
-    case SYS_munmap: return mm_unmap(cur->mm, a0, a1);
+    case SYS_munmap: return sys_munmap(a0, a1);
     case SYS_mprotect: return mm_protect(cur->mm, a0, a1, a2);
-    case SYS_madvise: return 0;
+    case SYS_madvise: return sys_madvise(a0, a1, a2);
     case SYS_mremap: return sys_mremap(a0, a1, a2, a3);
 
     case SYS_flock: return sys_flock(a0, a1);
@@ -1739,7 +1820,7 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
     case SYS_open: return sys_openat(AT_FDCWD, a0, a1, a2);
     case SYS_stat: return stat_path_u(a0, 1, a1);
     case SYS_lstat: return stat_path_u(a0, 0, a1);
-    case SYS_access: return sys_access(AT_FDCWD, a0);
+    case SYS_access: return sys_access(AT_FDCWD, a0, a1);
     case SYS_pipe: return sys_pipe2(a0, 0);
     case SYS_dup2: return sys_dup2(a0, a1, 0);
     case SYS_fork: return proc_fork(tf);
@@ -1773,6 +1854,7 @@ static long handle(struct trapframe *tf, long no, long a0, long a1, long a2, lon
 }
 
 void syscall_dispatch(struct trapframe *tf) {
+    cputime_kernel();
     long no = TF_SYSNO(tf);
     if (no == SYS_rt_sigreturn) {
         int r = proc_sigreturn(tf);
@@ -1788,6 +1870,7 @@ void syscall_dispatch(struct trapframe *tf) {
     proc_user_return(tf);
 }
 void trap_user_fault(struct trapframe *tf, const char *why, uintptr_t addr, int sig) {
+    cputime_kernel();
     kprintf("[chiffon] user fault: pid %d, %s at 0x%lx, rip 0x%lx\n", cur->pid, why, addr, TF_PC(tf));
     proc_exit(sig);
 }

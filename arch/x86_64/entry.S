@@ -39,6 +39,7 @@ isr_common:
     call trap_c
     .globl trap_return
 trap_return:
+    call cputime_return
     POPALL
     add $16, %rsp
     iretq

@@ -22,6 +22,10 @@ struct cpu {
     int id;                               /* 0 = boot CPU */
     int online;
     int idle;                             /* parked waiting for work: an IPI wakes it */
+    int last_pid;
+    uint64_t user_time, system_time, idle_time;
+    uint64_t time_sample;                 /* last hardware counter sample */
+    int time_mode;
 };
 extern struct cpu cpus[MAX_CPUS];
 extern int ncpus;                         /* online CPU count; read and update under the kernel lock */

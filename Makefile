@@ -131,6 +131,11 @@ ifeq ($(ARCH),x86)
 endif
 USER_SRC := $(wildcard $(ENVDIR)/src/*.c)
 USER_BIN := $(patsubst $(ENVDIR)/src/%.c,$(B)/userland/%,$(USER_SRC))
+ifeq ($(ENV),milkos2)
+ifneq ($(filter $(ARCH),aarch64 x86_64),)
+USER_BIN += $(B)/userland/oom-supervise $(B)/userland/oom-workload
+endif
+endif
 ifneq ($(filter $(ENV),demo milkos),)
 USER_BIN += $(B)/userland/vm-probe $(B)/userland/clock-probe $(B)/userland/hid-probe
 endif
@@ -191,6 +196,14 @@ $(B)/userland/%: $(ENVDIR)/src/%.c userland/libchiffon.h include/uapi/chiffon_ab
 	@mkdir -p $(dir $@)
 	$(UCC) $(UCFLAGS) -o $@ $<
 
+$(B)/userland/oom-supervise: userland/oom-supervise.c userland/libchiffon.h include/uapi/chiffon_abi.h
+	@mkdir -p $(dir $@)
+	$(UCC) $(UCFLAGS) -o $@ $<
+
+$(B)/userland/oom-workload: tools/release/oom_workload.c userland/libchiffon.h include/uapi/chiffon_abi.h
+	@mkdir -p $(dir $@)
+	$(UCC) $(UCFLAGS) -o $@ $<
+
 # milkOS also ships the standard loader CLI. Build the CLI and its embedded
 # service from the same implementation so both speak the bootstrap protocol.
 ifeq ($(ENV),milkos)
@@ -221,6 +234,11 @@ $(B)/busybox-inputs.stamp: FORCE
 $(B)/rootfs.stamp: tools/rootfs-https.sh $(B)/busybox-inputs.stamp $(wildcard $(BUSYBOX) $(OPENSSL_BIN) $(CA_CERTS))
 endif
 ifeq ($(ENV),milkos2)
+$(B)/musl-loader.stamp: FORCE
+	@mkdir -p $(B)
+	@printf '%s\n' "$$MUSL_LIBC" "$$MUSL" > $@.new
+	@cmp -s $@.new $@ && rm -f $@.new || mv $@.new $@
+$(B)/rootfs.stamp: $(B)/musl-loader.stamp $(if $(MUSL_LIBC),$(MUSL_LIBC),$(if $(MUSL),$(MUSL)/lib/libc.so))
 ifeq ($(CHIFFON_X11),1)
 $(B)/rootfs.stamp: tools/x11/stage.py tools/x11/fbdev.conf tools/x11/image-viewer.sh userland/xinput-bridge.c
 ifeq ($(wildcard $(B)/rootfs/usr/bin/startx),)

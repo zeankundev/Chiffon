@@ -3,8 +3,6 @@ set -e
 ROOT=${1:?usage: build.sh ROOTFS ARCH CROSS REPO}
 ARCH=${2:-${ARCH:-x86_64}}
 REPO=${4:-$(dirname "$0")/../..}
-MUSL=${MUSL:-/usr/local/musl}
-MUSL_LIBC=${MUSL_LIBC:-}
 OPENRC_STAGE=${OPENRC_STAGE:?set OPENRC_STAGE=\$HOME/openrc-stage}
 
 # ---- Alpine package settings ---------------------------------------------
@@ -65,25 +63,30 @@ mkdir -p "$ROOT/lib/rc/cache" "$ROOT/run/openrc" "$ROOT/run/lock"
 install_https "$ROOT"
 
 # ---- Alpine packages -----------------------------------------------------
-# Alpine's packages are musl-linked, so they match the loader copied below.
-# apk-tools-static is a static binary, so it runs on any Linux build host.
+# apk.static executes on the build host. Its --arch argument selects the
+# guest packages, including the matching musl interpreter and libraries.
 # Packages are installed with --no-scripts, and the Chiffon /etc files and
 # BusyBox are written after this step, so Alpine's baselayout and busybox
 # packages cannot overwrite them.
 apk_install() {
     mkdir -p "$WORK/apk" "$WORK/keys"
     idx="$WORK/apk/APKINDEX.main.tar.gz"
-    fetch "$ALPINE_MIRROR/$ALPINE_BRANCH/main/$ARCH/APKINDEX.tar.gz" "$idx" \
+    host_arch=$(uname -m)
+    host_repo="$ALPINE_MIRROR/$ALPINE_BRANCH/main/$host_arch"
+    fetch "$host_repo/APKINDEX.tar.gz" "$idx" \
         || { echo "build.sh: cannot fetch Alpine index" >&2; exit 1; }
 
     v=$(pkg_version "$idx" apk-tools-static)
     [ -n "$v" ] || { echo "build.sh: apk-tools-static not in index" >&2; exit 1; }
-    fetch "$ALPINE_MIRROR/$ALPINE_BRANCH/main/$ARCH/apk-tools-static-$v.apk" "$WORK/apk/apk-tools-static.apk"
+    fetch "$host_repo/apk-tools-static-$v.apk" "$WORK/apk/apk-tools-static.apk"
     tar -xzf "$WORK/apk/apk-tools-static.apk" -C "$WORK/apk" 2>/dev/null || true
     APK="$WORK/apk/sbin/apk.static"
     [ -x "$APK" ] || { echo "build.sh: apk.static not extracted" >&2; exit 1; }
 
     # Alpine signing keys, from the alpine-keys package
+    if [ "$host_arch" != "$ARCH" ]; then
+        fetch "$ALPINE_MIRROR/$ALPINE_BRANCH/main/$ARCH/APKINDEX.tar.gz" "$idx"
+    fi
     kv=$(pkg_version "$idx" alpine-keys)
     fetch "$ALPINE_MIRROR/$ALPINE_BRANCH/main/$ARCH/alpine-keys-$kv.apk" "$WORK/apk/alpine-keys.apk"
     tar -xzf "$WORK/apk/alpine-keys.apk" -C "$WORK/keys" 2>/dev/null || true
@@ -95,7 +98,7 @@ apk_install() {
         --repositories-file /dev/null \
         -X "$ALPINE_MIRROR/$ALPINE_BRANCH/main" \
         -X "$ALPINE_MIRROR/$ALPINE_BRANCH/community" \
-        add $CHIFFON_PACKAGES \
+        add musl $CHIFFON_PACKAGES \
         || { echo "build.sh: apk add failed" >&2; exit 1; }
 
     # Keep the repo list and keys inside the image so `apk update` works later
@@ -141,23 +144,16 @@ case $ARCH in
     x86_64)  LD=ld-musl-x86_64.so.1 ;;
     aarch64) LD=ld-musl-aarch64.so.1 ;;
 esac
-if [ -z "$MUSL_LIBC" ]; then
-    for candidate in \
-        "$MUSL/lib/libc.so" \
-        "/usr/lib/${ARCH}-linux-musl/libc.so" \
-        "/usr/${ARCH}-linux-musl/lib/libc.so" \
-        "/usr/local/${ARCH}-linux-musl/lib/libc.so"; do
-        if [ -f "$candidate" ]; then
-            MUSL_LIBC=$candidate
-            break
-        fi
-    done
+loader=${MUSL_LIBC:-${MUSL:+$MUSL/lib/libc.so}}
+if [ -n "$loader" ]; then
+    machine=$(LC_ALL=C readelf -h "$loader" | sed -n 's/^ *Machine: *//p')
+    case "$ARCH:$machine" in
+        x86_64:*X86-64*|aarch64:*AArch64*) ;;
+        *) echo "build.sh: wrong musl loader for $ARCH: $loader ($machine)" >&2; exit 1 ;;
+    esac
+    cp --remove-destination "$loader" "$ROOT/lib/$LD"
 fi
-[ -n "$MUSL_LIBC" ] && [ -f "$MUSL_LIBC" ] || {
-    echo "build.sh: musl libc not found; set MUSL_LIBC=/path/to/libc.so" >&2
-    exit 1
-}
-cp "$MUSL_LIBC" "$ROOT/lib/$LD"
+[ -f "$ROOT/lib/$LD" ] || { echo "build.sh: missing target interpreter /lib/$LD" >&2; exit 1; }
 ln -sf "$LD" "$ROOT/lib/libc.so"
 
 # ---- /etc basics ---------------------------------------------------------

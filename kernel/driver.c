@@ -59,6 +59,12 @@ size_t drivers_dump(char *buf, size_t n) {
 
 /* ---- IRQ routing ---- */
 static void (*irq_fn[NIRQ])(unsigned);
+uint64_t irq_total, irq_counts[NIRQ][MAX_CPUS];
+
+void irq_account(unsigned irq) {
+    irq_total++;
+    if (irq < NIRQ) irq_counts[irq][this_cpu()->id]++;
+}
 int irq_register(unsigned irq, void (*fn)(unsigned)) {
     if (irq >= NIRQ || irq_fn[irq]) return -EINVAL;
     irq_fn[irq] = fn;

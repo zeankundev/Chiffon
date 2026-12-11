@@ -126,6 +126,7 @@ void board_init(void) {
 }
 void board_irq(struct trapframe *tf) {
     uint32_t iar = gicv2_ack(GICC_BASE), id = iar & 0x3FF;
+    if (id < 1020) irq_account(id);
     if (id == TIMER_INTID) {
         armtimer_reload();
         gicv2_eoi(GICC_BASE, iar);
@@ -165,10 +166,12 @@ void board_secondary_init(int id) {
 void board_ipi_send(int cpu) { gicv2_sgi(GICD_BASE, cpu_gic_target[cpu], SGI_RESCHED); }
 
 void board_poweroff(void) {                                    /* PSCI SYSTEM_OFF */
-    register uint64_t x0 __asm__("x0") = 0x84000008;
-    __asm__ volatile("hvc #0" :: "r"(x0));
-    x0 = 0x84000008;
-    __asm__ volatile("smc #0" :: "r"(x0));
+    psci_call(0x84000008, 0, 0, 0);
+    arch_halt();
+}
+
+void board_restart(void) {                                     /* PSCI SYSTEM_RESET */
+    psci_call(0x84000009, 0, 0, 0);
     arch_halt();
 }
 

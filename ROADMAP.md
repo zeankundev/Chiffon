@@ -52,6 +52,7 @@ Hybrid integration advances the pointer, least-privilege and ownership items abo
 ### Storage and data integrity
 
 - [ ] Specify the persistence log’s durability guarantees and failure model. Verify ordering, torn writes, CRC handling, log-full behavior, compaction interruption, flush/barrier semantics, and recovery after forced power loss.
+  - [x] Replay a compacted journal after a hard stop following successful sync. At `5c734aaa`, the three-boot Demo test passed on single-vCPU x86_64 QEMU PC (ATA) and AArch64 QEMU virt (virtio-blk) with both whole-disk and MBR images. Interruption during outstanding I/O remains open. [Storage results and configuration](docs/RELEASE_EVIDENCE.md)
 - [ ] Ensure syscall success means the promised data is durable; propagate all write, flush, and metadata errors instead of logging and continuing as if saved.
 - [ ] Add filesystem consistency checks and recovery tooling. Define supported filesystem features precisely; keep unsupported ext journaling/features read-only and reject unsafe mounts.
 - [ ] Test disk-full conditions, bad blocks/device errors, concurrent writers, abrupt reset at every persistence stage, and repeated recovery. Keep backups/recovery guidance for deployment.
@@ -60,6 +61,7 @@ Hybrid integration advances the pointer, least-privilege and ownership items abo
 ### Release evidence and operations
 
 - [ ] Create automated host tests, in-kernel self-tests, syscall ABI checks, fuzz targets, and QEMU boot/integration tests for both architectures. Tests must have timeouts and reliable pass/fail markers.
+  - [x] Compile the v1 ABI fixture with both target compilers and run the shared boot-memory fixture with ASan and UBSan on the host. Both checks passed for the Demo qualification at `5c734aaa`. [Commands, tool versions and results](docs/RELEASE_EVIDENCE.md)
 - [ ] Add CI for clean builds, warnings-as-errors, static analysis, tests, and supported QEMU configurations. Preserve logs and artifacts for failures.
 - [ ] Establish a release process: versioned ABI, changelog, reproducible build inputs, image checksums/signatures as required, known-issue list, upgrade/recovery instructions, and rollback procedure.
 - [ ] Add diagnostics suitable for deployment: persistent crash reason, useful logs, health/status reporting, and a way to recover without losing user data.
@@ -86,11 +88,20 @@ Hybrid integration advances the pointer, least-privilege and ownership items abo
 
 ### System services and desktop
 
+The [Linux desktop ABI matrix and musl probe](docs/LINUX_DESKTOP.md) track the static and dynamic executable paths, event loop, local IPC, and display interfaces for the desktop target. The [memory-pressure procedure](docs/MEMORY_PRESSURE.md) covers user allocation headroom and the optional workload supervisor.
+
 - [ ] Define a service manager contract (dependency ordering, supervision, restart policy, logs, shutdown, permissions, and service isolation). Implement a systemd-compatible environment only if Linux/systemd compatibility is a project goal; otherwise document the Chiffon service manager target.
-- [ ] Implement stable graphics/input APIs, accelerated or usable display drivers, windowing/compositor, fonts, clipboard, and desktop settings.
-- [ ] Complete audio, USB input/storage, networking, power management, battery, display modes, and common device-driver support for the actual supported hardware list.
-- [ ] Add user accounts, login/session management, access control, configuration, and recovery flows for desktop use.
-- [ ] Validate the desktop with realistic applications and sustained workloads, not just a framebuffer demo.
+- [ ] Define and publish the desktop compatibility target: a Linux userspace ABI for running Linux-built Wayland components and applications, with a documented syscall, ioctl, device, and protocol support matrix. Keep this distinct from implementing Linux kernel internals or promising general Linux distribution compatibility.
+- [ ] Establish the prerequisite POSIX process and thread ABI for desktop workloads: `clone`/threads, TLS, futexes, signals, shared memory, `mmap`/`munmap`, `poll`/`epoll`, eventfd/timerfd or documented alternatives, file descriptor passing, UNIX sockets, and correct `execve`/process lifecycle behavior. Run musl and relevant Linux ABI compatibility tests.
+- [ ] Provide a maintained libc and a reproducible Linux-targeted cross-toolchain and sysroot (headers, startup objects, linker scripts, libraries, pkg-config metadata). Build and run a small Linux userspace under Chiffon before attempting a graphical stack.
+- [ ] Choose and document the initial compositor and graphics stack (for example, wlroots-based compositor with a software renderer). Port only the Linux interfaces it actually needs, then expand from measured application requirements.
+- [ ] Define a stable display backend contract for modes, pixel formats, buffer allocation, damage/presentation, synchronization, hotplug and ownership. Implement a usable single-display software path first, including safe buffer lifetime and mapping; add accelerated rendering only with a supported GPU API/driver and isolation model.
+- [ ] Add input APIs compatible with the selected Linux userspace stack: keyboard keycodes and press/release, pointer motion/buttons, focus, device discovery/removal, permissions, and event readiness. Bridge existing kernel TTY/input and trusted device transports through the established hybrid boundary; do not expose controller/DMA authority to the compositor.
+- [ ] Implement the Wayland display protocol and core globals needed for a basic session (compositor, shared memory buffers, outputs, seats, keyboard, pointer, data-device clipboard, and presentation/frame callbacks). Add protocol tests for malformed clients, disconnects, resource cleanup, and server restart.
+- [ ] Complete the supporting session services: fonts and text input, clipboard/data transfer, settings, D-Bus or a documented replacement, audio, networking, power management, display modes, and common device support for the actual supported hardware list. Track each service's Linux ABI needs and confinement.
+- [ ] Add user accounts, login/session management, access control, per-user runtime directories, environment setup, configuration, and recovery flows suitable for starting and ending a graphical session safely.
+- [ ] Package and boot a minimal Linux userspace session: login/session manager, compositor, terminal, launcher, and a small set of Wayland clients. Verify keyboard and pointer interaction, resize/output behavior, clipboard, multiple clients, process termination, and recovery after compositor failure.
+- [ ] Validate the desktop with realistic applications and sustained workloads, including memory pressure, repeated session start/stop, display/input hotplug where supported, and both supported architectures where the hardware path exists. Publish exact tested applications and limitations; a framebuffer demo alone is not desktop evidence.
 
 ### Storage and networking breadth
 

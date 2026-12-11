@@ -5,6 +5,11 @@ extern const uint8_t _initrd_start[], _initrd_end[];
 
 static const char *on_exit_policy = "poweroff";
 
+void __attribute__((weak)) board_restart(void) {
+    kprintf("board: no restart method, halting\n");
+    arch_halt();
+}
+
 void kernel_poweroff(void) {
     int r = persist_sync_all();
     if (r) kprintf("[persist] warning: some changes were not saved\n");

@@ -1,5 +1,6 @@
 /* Linux arm64 (asm-generic) syscall numbers (subset) */
 #define SYS_getcwd 17
+#define SYS_eventfd2 19
 #define SYS_dup 23
 #define SYS_dup3 24
 #define SYS_fcntl 25

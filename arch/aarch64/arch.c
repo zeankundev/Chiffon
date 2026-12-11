@@ -21,11 +21,15 @@ void arch_init(void) {
     __asm__ volatile("msr vbar_el1,%0; isb" :: "r"((uint64_t)vectors));
     /* Allow EL0 to read the physical timer counter and frequency for IPC benchmarking */
     __asm__ volatile("msr cntkctl_el1, %0; isb" :: "r"((uint64_t)(1 << 1)));
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    cputime_init(frequency);
     kprintf("arch: aarch64 vectors ready\n");
 }
 
 /* ---------------- traps ---------------- */
 void irq_c(struct trapframe *tf) {
+    cputime_kernel();
     board_irq(tf);                                    /* acknowledge + timer tick are the board's job */
     if (TF_FROM_USER(tf)) proc_user_return(tf);
 }

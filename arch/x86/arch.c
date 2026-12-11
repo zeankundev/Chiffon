@@ -107,6 +107,7 @@ void trap_c(struct trapframe *tf) {
     }
     int user = TF_FROM_USER(tf);
     if (n >= 32 && n < 48) {
+        cputime_kernel();
         board_irq(tf);
         if (user) proc_user_return(tf);
         return;

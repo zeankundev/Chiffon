@@ -42,6 +42,7 @@ isr_common:
     add $4, %esp
     .globl trap_return
 trap_return:
+    call cputime_return
     popal
     add $8, %esp
     iret

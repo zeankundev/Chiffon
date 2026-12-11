@@ -8,6 +8,7 @@
  * Subsystems expose their services to the rest of the system over IPC (see ipc.h). */
 #pragma once
 #include <stddef.h>
+#include "smp.h"
 
 enum drv_class { DRV_BUS, DRV_INPUT, DRV_DISPLAY, DRV_BLOCK, DRV_CHAR, DRV_NET, DRV_MISC };
 enum drv_state { DRV_IDLE, DRV_ACTIVE, DRV_ABSENT, DRV_FAILED };
@@ -30,6 +31,8 @@ size_t drivers_dump(char *buf, size_t n);
 
 /* interrupt routing for drivers (IRQ line numbers are board-defined: PIC IRQn on x86) */
 #define NIRQ 32
+void irq_account(unsigned irq);
+extern uint64_t irq_total, irq_counts[NIRQ][MAX_CPUS];
 int  irq_register(unsigned irq, void (*fn)(unsigned irq));
 void irq_dispatch(unsigned irq);
 

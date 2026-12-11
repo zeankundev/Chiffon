@@ -82,12 +82,13 @@ void board_init(void) {
 void board_irq(struct trapframe *tf) {
     uint32_t pend = *LOCAL_IRQ_PENDING0;
     if (pend & (1 << 1)) { /* Core 0 CNTPNSIRQ pending */
+        irq_account(1);
         armtimer_reload();
         timer_tick(TF_FROM_USER(tf));
     }
 }
 
-void board_poweroff(void) {
+void board_restart(void) {
     /* Raspberry Pi Power Manager Watchdog reset */
     volatile uint32_t *pm_rstc = (volatile uint32_t *)P2V(0x3F10001CUL);
     volatile uint32_t *pm_wdog = (volatile uint32_t *)P2V(0x3F100024UL);
@@ -95,6 +96,8 @@ void board_poweroff(void) {
     *pm_rstc = 0x5A000102; /* Full reset */
     arch_halt();
 }
+
+void board_poweroff(void) { board_restart(); }
 
 int board_blk_init(void) {
     return -1; /* SD/MMC block driver can be added or boot from initramfs */

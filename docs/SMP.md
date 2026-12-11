@@ -60,3 +60,25 @@ The hybrid integration suites use one vCPU per guest. They cover user-server res
 - On x86_64 QEMU with several vCPUs and `smp=on`, the kernel should report
   one online CPU and complete boot. Per-CPU queries should return logical
   CPU 0.
+
+For a repeatable startup check, a human operator can run the following on a
+Linux host with Python 3.11+, both QEMU system emulators, and matching
+full-profile Demo kernel and disk images. Use a new evidence directory for
+each run:
+
+```sh
+python3 tools/release/smp_smoke.py aarch64 chiffon_aarch64.bin \
+  chiffon-demo-aarch64.img build/evidence/smp-arm64
+python3 tools/release/smp_smoke.py x86_64 chiffon_x86_64.bin \
+  chiffon-demo-x86_64.img build/evidence/smp-amd64
+```
+
+Each run uses four QEMU vCPUs and a temporary disk snapshot. The AArch64 run
+expects one announcement for each secondary ID 1–3, online counts 2–4, and
+four entries in `/proc/cpuinfo`; the x86_64 run passes `smp=on` and expects
+only processor 0. Both require a working shell command and clean poweroff.
+The evidence directory records the command, image hashes, serial output and
+pass/fail result; a timeout preserves the partial log. Record the candidate
+commit and QEMU version alongside the evidence. This check does not exercise
+startup failure, CPU identity on each running CPU, races, or SMP stress and
+does not close the roadmap gates.

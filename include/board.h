@@ -21,6 +21,7 @@ void board_init(void);
 void board_irq(struct trapframe *tf);
 
 void board_poweroff(void) __attribute__((noreturn));
+void board_restart(void) __attribute__((noreturn));
 
 int board_blk_init(void);
 uint64_t board_blk_sectors(void);

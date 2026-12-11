@@ -204,8 +204,31 @@ static uint64_t rtc_epoch(void) {
     return 0;
 }
 
+/* Measure the TSC against PIT channel 2 before enabling the scheduler timer. */
+static void init_cpu_clock(void) {
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (!(d & (1u << 4))) return;
+    uint8_t gate = inb(0x61);
+    unsigned period = 1193182 / HZ;
+    outb(0x61, gate & ~3u);
+    outb(0x43, 0xb0);
+    outb(0x42, period & 0xff);
+    outb(0x42, period >> 8);
+    uint64_t start = cputime_counter();
+    outb(0x61, (gate & ~2u) | 1u);
+    for (unsigned i = 0; i < 100000; i++) {
+        if (inb(0x61) & 0x20) {
+            cputime_init((cputime_counter() - start) * HZ);
+            break;
+        }
+    }
+    outb(0x61, gate);
+}
+
 void board_init(void) {
     clock_set_boot_epoch(rtc_epoch());
+    init_cpu_clock();
     pic_pit_init(HZ);
     if (com1_ok) driver_note("ns16550", "COM1 serial console 115200 8N1", DRV_CHAR);
     driver_note("pic-pit", "8259 PIC + 8254 PIT, 100 Hz tick", DRV_MISC);
@@ -215,9 +238,21 @@ void board_init(void) {
 }
 void board_irq(struct trapframe *tf) {
     unsigned v = tf->trapno;
+    irq_account(v - 32);
     pic_eoi(v);
     if (v == 32) timer_tick(TF_FROM_USER(tf));
     else irq_dispatch(v - 32);                       /* drivers registered with irq_register() */
+}
+
+void board_restart(void) {
+    outb(0xcf9, 0x06); /* chipset reset, including QEMU PC */
+    for (unsigned i = 0; i < 100000; i++) {
+        if (!(inb(0x64) & 2)) { outb(0x64, 0xfe); break; }
+    }
+    /* Fall back to a processor reset on machines without a reset controller. */
+    const struct { uint16_t limit; uintptr_t base; } __attribute__((packed)) empty_idt = {0, 0};
+    __asm__ volatile("lidt %0; int3" :: "m"(empty_idt) : "memory");
+    arch_halt();
 }
 
 void board_poweroff(void) {

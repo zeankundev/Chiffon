@@ -54,17 +54,22 @@ void board_init(void) {
 }
 void board_irq(struct trapframe *tf) {
     uint32_t iar = gicv2_ack(D.gicc), id = iar & 0x3FF;
+    if (id < 1020) irq_account(id);
     if (id == D.timer_intid) {
         armtimer_reload();
         gicv2_eoi(D.gicc, iar);
         timer_tick(TF_FROM_USER(tf));
     } else if (id < 1020) gicv2_eoi(D.gicc, iar);
 }
-void board_poweroff(void) {
-    register uint64_t x0 __asm__("x0") = 0x84000008;                     /* PSCI SYSTEM_OFF */
-    if (D.psci_smc) __asm__ volatile("smc #0" :: "r"(x0)); else __asm__ volatile("hvc #0" :: "r"(x0));
+static void psci_shutdown(uint64_t function) __attribute__((noreturn));
+static void psci_shutdown(uint64_t function) {
+    register uint64_t x0 __asm__("x0") = function;
+    if (D.psci_smc) __asm__ volatile("smc #0" : "+r"(x0) :: "memory");
+    else __asm__ volatile("hvc #0" : "+r"(x0) :: "memory");
     arch_halt();
 }
+void board_poweroff(void) { psci_shutdown(0x84000008); }
+void board_restart(void) { psci_shutdown(0x84000009); }
 
 int board_blk_init(void) {
     for (int i = 0; i < D.nvirtio; i++) {

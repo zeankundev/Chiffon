@@ -69,10 +69,11 @@ static void vfmt(struct sink *s, const char *f, va_list ap) {
         while (*f == 'l' || *f == 'z') { lng++; f++; }
         switch (*f) {
         case 'd': case 'i': {
-            long long v = lng ? va_arg(ap, long) : va_arg(ap, int);
+            long long v = lng == 2 ? va_arg(ap, long long) : lng ? va_arg(ap, long) : va_arg(ap, int);
             putnum(s, v < 0 ? -(unsigned long long)v : (unsigned long long)v, 10, v < 0, width, zero, left, 0); break; }
-        case 'u': putnum(s, lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned), 10, 0, width, zero, left, 0); break;
-        case 'x': case 'X': putnum(s, lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned), 16, 0, width, zero, left, *f == 'X'); break;
+        case 'u': putnum(s, lng == 2 ? va_arg(ap, unsigned long long) : lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned), 10, 0, width, zero, left, 0); break;
+        case 'o': putnum(s, lng == 2 ? va_arg(ap, unsigned long long) : lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned), 8, 0, width, zero, left, 0); break;
+        case 'x': case 'X': putnum(s, lng == 2 ? va_arg(ap, unsigned long long) : lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned), 16, 0, width, zero, left, *f == 'X'); break;
         case 'p': put(s, '0'); put(s, 'x'); putnum(s, (uintptr_t)va_arg(ap, void *), 16, 0, 0, 0, 0, 0); break;
         case 'c': put(s, (char)va_arg(ap, int)); break;
         case 's': {
@@ -96,8 +97,15 @@ void kvprintf(const char *fmt, va_list ap) {       /* kprintf for callers that a
     vfmt(&s, fmt, ap);
 }
 int ksnprintf(char *buf, size_t n, const char *fmt, ...) {
-    struct sink s = {buf, 0, n}; va_list ap;
-    va_start(ap, fmt); vfmt(&s, fmt, ap); va_end(ap);
+    va_list ap;
+    va_start(ap, fmt);
+    int len = kvsnprintf(buf, n, fmt, ap);
+    va_end(ap);
+    return len;
+}
+int kvsnprintf(char *buf, size_t n, const char *fmt, va_list ap) {
+    struct sink s = {buf, 0, n};
+    vfmt(&s, fmt, ap);
     if (n) buf[s.pos < n ? s.pos : n - 1] = 0;
     return (int)s.pos;
 }

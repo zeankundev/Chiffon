@@ -68,6 +68,7 @@ int cfg_foreach(const char *sect, void (*cb)(const char *, const char *, void *)
 
 static char cmdline[256], cmdval[128];
 void cmdline_set(const char *s) { strlcpy(cmdline, s ? s : "", sizeof cmdline); }
+const char *cmdline_raw(void) { return cmdline; }
 const char *cmdline_get(const char *key) {
     size_t kl = strlen(key);
     for (const char *p = cmdline; *p;) {

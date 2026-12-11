@@ -57,11 +57,15 @@ jobs:
           }
           run_check abi "$ABI_CC" -std=c11 -ffreestanding -Wall -Wextra -Werror \
             -Iinclude -fsyntax-only tools/release/abi_v1.c
+          run_check bootmem-analysis gcc -std=c11 -O0 -Wall -Wextra -Werror -fanalyzer \
+            -Iinclude -Iarch/x86_64 -c tools/release/bootmem_test.c -o build/bootmem-analysis.o
           run_check bootmem-compile gcc -std=c11 -g -O1 -Wall -Wextra -Werror \
             -fsanitize=address,undefined -fno-sanitize-recover=all -fno-pie -no-pie \
             -Iinclude -Iarch/x86_64 tools/release/bootmem_test.c -o build/bootmem-test
           run_check bootmem timeout --kill-after=2s 15s build/bootmem-test
-          run_check build make ENV=demo ARCH="$ARCH" DEVICE=qemu
+          run_check storage-recovery python3 -B tools/release/storage_recovery_test.py
+          run_check build make ENV=demo ARCH="$ARCH" DEVICE=qemu \
+            "CC=$ABI_CC -Werror" "UCC=$ABI_CC -Werror"
       - name: Boot the Demo image and run the VM probe
         run: |
           image="build/demo/$ARCH-qemu"
@@ -73,4 +77,4 @@ jobs:
         with:
           name: readiness-${{ matrix.arch }}
           path: build/evidence/
-          if-no-files-found: warn
+          if-no-files-found: error

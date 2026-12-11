@@ -106,6 +106,8 @@
 #define SYS_pselect6 270
 #define SYS_ppoll 271
 #define SYS_set_robust_list 273
+#define SYS_eventfd 284
+#define SYS_eventfd2 290
 #define SYS_dup3 292
 #define SYS_pipe2 293
 #define SYS_prlimit64 302

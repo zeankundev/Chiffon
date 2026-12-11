@@ -19,6 +19,7 @@ typedef long off_t;
 #define ESRCH 3
 #define EINTR 4
 #define EIO 5
+#define E2BIG 7
 #define ENOEXEC 8
 #define EBADF 9
 #define ECHILD 10
@@ -154,6 +155,7 @@ char *strrchr(const char *, int);
 void kprintf(const char *fmt, ...);
 void kvprintf(const char *fmt, __builtin_va_list ap);
 int ksnprintf(char *buf, size_t n, const char *fmt, ...);
+int kvsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 void panic(const char *fmt, ...) __attribute__((noreturn));
 int hardware_random_word(uint64_t *out);
 void kernel_random_fill(void* buf, size_t n);
@@ -165,6 +167,8 @@ const char *cfg_get(const char *section, const char *key, const char *def);
 int cfg_foreach(const char *section, void (*cb)(const char *key, const char *val, void *ctx), void *ctx);
 void cmdline_set(const char *s);
 const char *cmdline_get(const char *key);
+const char *cmdline_raw(void);
+const char *kernel_hostname(void);
 
 void pmm_init(uintptr_t start, uintptr_t end);
 size_t pmm_add_range(uintptr_t start, uintptr_t end);   /* more usable RAM, e.g. PSRAM: frames added */
@@ -173,6 +177,7 @@ int pmm_retain(uintptr_t pa);
 void pmm_free(uintptr_t pa);
 size_t pmm_free_count(void);
 size_t pmm_total_count(void);
+extern uint64_t pmm_allocated_pages, pmm_freed_pages;
 void heap_init(void *base, size_t size);
 void heap_add_region(void *base, size_t size);          /* a second kernel-heap region */
 size_t heap_total_bytes(void);
@@ -192,6 +197,8 @@ struct mm {
     struct vma vma[NVMA];
     int nvma;
     uintptr_t brk_start, brk_end, mmap_next;
+    uintptr_t arg_start, arg_end, env_end;
+    uintptr_t code_start, code_end, data_start, data_end, stack_start;
 };
 struct file;
 struct filetab { int refs; struct file *f[NOFILE]; };
@@ -213,6 +220,8 @@ struct signal_frame;
 
 struct proc {
     int pid, ppid, pgid, sid, state, killed, exit_status, umask;
+    int last_cpu;
+    uint64_t start_tick, user_time, system_time, child_user_time, child_system_time;
     int vfork_waiting;
     uint64_t alarm_deadline, alarm_interval;
     int tgid;                /* thread group: the pid of the group leader (getpid) */
@@ -231,6 +240,7 @@ struct proc {
     struct trapframe *tf;
     struct filetab *ft;      /* open files, shared by the threads of a group */
     char cwd[PATH_MAX];
+    char exe[PATH_MAX];
     struct signal_action sigactions[65];
     uint64_t sigmask, sigpending, suspend_saved_mask;
     int sigsuspended;
@@ -258,6 +268,15 @@ extern struct proc ptable[NPROC];
 extern volatile uint64_t ticks;
 void clock_set_boot_epoch(uint64_t seconds);
 uint64_t clock_realtime_seconds(void);
+uint64_t clock_boot_seconds(void);
+uint64_t cputime_counter(void);
+uint64_t cputime_ticks(uint64_t time);
+uint64_t uptime_ticks(void);
+void cputime_init(uint64_t frequency);
+void cputime_kernel(void);
+void cputime_idle(void);
+void cputime_return(void);
+void cputime_sample(int from_user);
 
 /* Hybrid driver subsystem */
 int  cap_check(struct proc *p, uint32_t type, uintptr_t val1, size_t val2);
@@ -295,6 +314,13 @@ int  proc_thread(struct trapframe *tf, unsigned long flags, uintptr_t stack, uin
 void proc_exit_group(int wstatus) __attribute__((noreturn));
 int  proc_kill_tid(int tgid, int tid, int sig);
 int  proc_may_control(const struct proc *target);
+int  proc_visible(const struct proc *p);
+struct proc *proc_find(int pid);
+struct proc_counts { unsigned running, total; };
+struct proc_counts proc_counts(void);
+extern unsigned proc_loadavg[3];  /* units of 1/2048 */
+extern unsigned proc_last_pid;
+extern uint64_t proc_created, sched_switches;
 void mm_put(struct mm *m);
 void *futex_key(struct mm *m, uintptr_t uaddr);
 int  futex_wake_key(void *key, int n);
@@ -316,6 +342,7 @@ int mm_detach_empty_tables(uintptr_t root, uintptr_t va, unsigned levels, uint64
 int  mm_copyout(struct mm *mm, uintptr_t va, const void *src, size_t len);
 int  mm_load_bytes(struct mm *mm, uintptr_t va, const void *src, size_t len);
 int  mm_user_write(struct mm *mm, uintptr_t va, size_t len);
+size_t mm_read_ram(const struct mm *mm, uintptr_t va, void *dst, size_t len);
 int  uok(uintptr_t va, size_t len);
 int  uwok(uintptr_t va, size_t len);
 int  ustrcpy(char *dst, uintptr_t usrc, size_t max);
@@ -323,6 +350,7 @@ int  ustrcpy(char *dst, uintptr_t usrc, size_t max);
 enum { DEV_NONE, DEV_NULL, DEV_ZERO, DEV_TTY, DEV_FB, DEV_INPUT, DEV_RANDOM, DEV_KMSG, DEV_PTMX };
 enum node_data_state { NODE_DATA_MEMORY, NODE_DATA_UNLOADED, NODE_DATA_CLEAN };
 struct tmp_mount;
+enum { PROCFS_NONE, PROCFS_TRIGGER };
 struct node {
     char *path; uint32_t mode; int dev;
     int minor;       /* DEV_TTY: which terminal (serial, screen N, or a TTY_*_MINOR alias) */
@@ -339,6 +367,7 @@ struct node {
     int unflushed;   /* contents changed since they were last written to the persistence log */
     struct tmp_mount *mount;
     int covered;
+    int proc_kind, proc_pid;
 };
 
 #define VFS_MS_RDONLY     1UL
@@ -358,6 +387,10 @@ int vfs_unmount_pseudo(const char *target, int flags);
 int vfs_is_mountpoint(const struct node *n);
 int vfs_same_mount(const struct node *n, const char *path);
 int vfs_noexec(const struct node *n);
+int vfs_readonly(const struct node *n);
+int vfs_emergency_remount(void);
+int vfs_readlink(const struct node *n, char *target);
+int vfs_proc_access(const struct node *n, int mode);
 struct vfs_statfs {
     uint64_t type, block_size, blocks, blocks_free, blocks_available;
     uint64_t files, files_free;
@@ -377,10 +410,21 @@ struct fs_driver {
     int (*read)(struct node *n, void *buf);
 };
 extern const struct fs_driver ext_driver;
-enum { F_NODE = 1, F_PIPE_R, F_PIPE_W, F_SOCKET, F_EPOLL };
+enum { F_NODE = 1, F_PIPE_R, F_PIPE_W, F_SOCKET, F_EPOLL, F_EVENTFD };
 struct pipe;
 struct socket;
-struct file { int type, refs, flags, pty_minor, fb_writing; struct node *node; size_t off; struct pipe *pipe; struct socket *sock; struct epoll *epoll; };
+struct file {
+    int type, refs, flags, pty_minor, fb_writing;
+    struct node *node;
+    size_t off;
+    struct pipe *pipe;
+    struct socket *sock;
+    struct epoll *epoll;
+    uint64_t eventfd_count;
+    int eventfd_semaphore;
+    uint8_t *proc_data;
+    size_t proc_size;
+};
 
 void vfs_init(void);
 struct vfs_mount_snapshot;
@@ -457,7 +501,13 @@ void persist_chmod(struct node *n);
 int  persist_flush(struct node *n);
 int  persist_sync_all(void);
 
-void procfs_refresh(void);
+void procfs_init(void);
+void procfs_refresh_pids(void);
+int procfs_readlink(const struct node *n, char *target);
+ssize_t procfs_read(struct file *f, void *buf, size_t n);
+int sysrq_allowed(void);
+ssize_t sysrq_write(const void *buf, size_t n);
+void procfs_log_memory(void);
 
 /* tty.c: one terminal per device minor (0 = serial /dev/ttyS0, 1..VT_SCREENS = /dev/tty1..N) */
 int pty_open(struct file *f);
@@ -477,6 +527,8 @@ void tty_rx(int minor, int c);               /* input byte for a specific tty (s
 void console_poll(void);
 int  tty_resolve(int minor);                 /* alias -> real minor, or -errno (-ENXIO without a controlling tty) */
 void tty_set_session(int minor, int pid);    /* make pid the session leader of a tty */
+int tty_foreground_group(int minor);
+unsigned tty_device_number(int minor);
 ssize_t tty_read(int minor, void *buf, size_t n, int nonblock);
 ssize_t tty_write(int minor, const void *buf, size_t n);
 long tty_ioctl(int minor, unsigned long cmd, uintptr_t arg);

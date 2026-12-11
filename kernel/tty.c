@@ -86,6 +86,15 @@ int tty_resolve(int minor) {
 }
 
 void tty_set_session(int minor, int pid) { if (minor >= 0 && minor < NTTY) ttys[minor].foreground = ttys[minor].leader = pid; }
+int tty_foreground_group(int minor) {
+    struct tty *t = terminal(minor);
+    return t && t->foreground ? t->foreground : -1;
+}
+unsigned tty_device_number(int minor) {
+    if (!terminal(minor)) return 0;
+    if (minor >= NTTY) return (136 << 8) | (minor - NTTY);
+    return (4 << 8) | (minor == TTY_SERIAL_MINOR ? 64 : minor);
+}
 
 static void dev_putc(struct tty *t, int c) {
     if (t->minor >= NTTY) {

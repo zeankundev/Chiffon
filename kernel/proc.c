@@ -3,11 +3,23 @@
 struct proc ptable[NPROC];
 volatile uint64_t ticks;
 static int next_pid = 1;
+unsigned proc_last_pid, proc_loadavg[3];
+uint64_t proc_created, sched_switches;
 int init_pid = 1;
 static uint8_t kstacks[NPROC][KSTACK_SIZE] __attribute__((aligned(16)));
 
 #define PGDN(x) ((x) & ~(PAGE_SIZE - 1))
 #define PGUP(x) (((x) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
+
+/* Keep a small amount of physical memory available to kernel and teardown
+ * paths when allocating user RAM. This is admission control, not a global
+ * PMM reserve: kernel and device allocations may still consume it. Leave
+ * room for a data frame and up to three intermediate page-table frames. */
+static size_t user_frame_headroom(void) {
+    size_t reserve = pmm_total_count() / 64;
+    if (reserve > 16) reserve = 16;
+    return reserve + 4;
+}
 
 /* All supported user page tables use 512 64-bit entries below the root,
  * with bit 0 marking valid entries. The caller invalidates cached walks
@@ -45,7 +57,7 @@ static struct vma *vma_left(struct mm *mm, uintptr_t s, int dev, int noexec, int
             return &mm->vma[i];
     return 0;
 }
-static const struct vma *vma_at(struct mm *mm, uintptr_t a) {
+static const struct vma *vma_at(const struct mm *mm, uintptr_t a) {
     for (int i = 0; i < mm->nvma; i++)
         if (a >= mm->vma[i].start && a < mm->vma[i].end) return &mm->vma[i];
     return 0;
@@ -60,11 +72,15 @@ static int map_pages(struct mm *mm, uintptr_t va, size_t len, uintptr_t phys, in
     if (s < stack_base && e > stack_base - PAGE_SIZE) return -EINVAL;
     struct vma *left = vma_left(mm, s, dev, noexec, anon);
     if (!left && mm->nvma >= NVMA) return -ENOMEM;
-    if (!dev && (e - s) / PAGE_SIZE > pmm_free_count()) return -ENOMEM;
+    if (!dev) {
+        size_t free = pmm_free_count(), headroom = user_frame_headroom();
+        if (free < headroom || (e - s) / PAGE_SIZE > free - headroom + 1) return -ENOMEM;
+    }
     for (uintptr_t a = s; a < e; a += PAGE_SIZE)
         if (arch_translate(mm->root, a)) return -ENOMEM;
     uintptr_t a;
     for (a = s; a < e; a += PAGE_SIZE) {
+        if (!dev && pmm_free_count() < user_frame_headroom()) break;
         uintptr_t pa = dev ? phys + (a - s) : pmm_alloc();
         if (!dev && !pa) break;
         int r = dev ? arch_map_device_user(mm->root, a, pa, prot) : arch_map(mm->root, a, pa, prot);
@@ -211,6 +227,22 @@ int mm_copyout(struct mm *mm, uintptr_t va, const void *src, size_t len) {
     if (!mm_user_write(mm, va, len)) return -EFAULT;
     return mm_load_bytes(mm, va, src, len);
 }
+size_t mm_read_ram(const struct mm *mm, uintptr_t va, void *dst, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        const struct vma *v = vma_at(mm, va);
+        if (!v || v->dev || !(arch_page_prot(mm->root, va) & VM_READ)) break;
+        size_t off = va & (PAGE_SIZE - 1);
+        uintptr_t pa = arch_translate(mm->root, va - off);
+        if (!pa) break;
+        size_t n = PAGE_SIZE - off;
+        if (n > len - done) n = len - done;
+        memcpy((uint8_t *)dst + done, P2V(pa + off), n);
+        done += n;
+        va += n;
+    }
+    return done;
+}
 int uok(uintptr_t va, size_t len) {
     return mm_access(cur->mm, va, len, VM_READ);
 }
@@ -272,13 +304,16 @@ static void futex_timeouts(void) {
 }
 
 struct proc *proc_alloc(void) {
+    if (next_pid == INT32_MAX) return 0;
     for (int i = 0; i < NPROC; i++) {
         struct proc *p = &ptable[i];
         if (p->state != P_UNUSED) continue;
         memset(p, 0, sizeof *p);
         p->state = P_EMBRYO;
         p->pid = next_pid++;
+        proc_last_pid = p->pid;
         p->tgid = p->pid;
+        p->start_tick = uptime_ticks();
         p->kstack = kstacks[i];
         p->umask = 022;
         strlcpy(p->cwd, "/", sizeof p->cwd);
@@ -286,6 +321,26 @@ struct proc *proc_alloc(void) {
         return p;
     }
     return 0;
+}
+
+int proc_visible(const struct proc *p) {
+    return p->state != P_UNUSED && p->state != P_EMBRYO;
+}
+
+struct proc *proc_find(int pid) {
+    for (int i = 0; i < NPROC; i++)
+        if (ptable[i].pid == pid && proc_visible(&ptable[i])) return &ptable[i];
+    return 0;
+}
+
+struct proc_counts proc_counts(void) {
+    struct proc_counts counts = {0};
+    for (int i = 0; i < NPROC; i++) {
+        if (!proc_visible(&ptable[i])) continue;
+        counts.total++;
+        if (ptable[i].state == P_RUNNABLE || ptable[i].state == P_RUNNING) counts.running++;
+    }
+    return counts;
 }
 
 /* rseq(2): the kernel writes the CPU a thread runs on into its registered struct rseq.  A thread
@@ -302,6 +357,7 @@ void rseq_publish(struct proc *p, int cpu) {
 void scheduler(void) {
     struct cpu *c = this_cpu();
     int last = c->id * 4;
+    cputime_kernel();
     for (;;) {
         for (int i = 0; i < NPROC; i++) if (ptable[i].state == P_ZOMBIE && ptable[i].ppid == 0) ptable[i].state = P_UNUSED;
         struct proc *n = 0;
@@ -310,13 +366,19 @@ void scheduler(void) {
             if (p->state == P_RUNNABLE) { n = p; last = p - ptable; break; }
         }
         if (!n) {
+            if (c->last_pid) { sched_switches++; c->last_pid = 0; }
             c->idle = 1;
+            cputime_idle();
             klock_leave();
             arch_idle();
             klock_enter();
+            cputime_kernel();
             c->idle = 0;
             continue;
         }
+        if (c->last_pid != n->pid) { sched_switches++; c->last_pid = n->pid; }
+        n->last_cpu = c->id;
+        cputime_kernel();
         c->proc = n; n->state = P_RUNNING;
         arch_aspace_switch(n->mm->root);
         rseq_publish(n, c->id);
@@ -328,7 +390,10 @@ void scheduler(void) {
         c->proc = 0;
     }
 }
-static void sched(void) { arch_switch(&cur->ksp, this_cpu()->sched_ctx); }
+static void sched(void) {
+    cputime_kernel();
+    arch_switch(&cur->ksp, this_cpu()->sched_ctx);
+}
 void yield(void) { cur->state = P_RUNNABLE; sched(); }
 void sleep_on(void *chan) { cur->chan = chan; cur->state = P_SLEEPING; sched(); cur->chan = 0; }
 void wakeup(void *chan) {
@@ -338,8 +403,17 @@ void wakeup(void *chan) {
     if (woke) sched_kick();
 }
 void timer_tick(int from_user) {
-    if (this_cpu()->id == 0) {                /* one clock: only the boot CPU counts ticks */
+    struct cpu *cpu = this_cpu();
+    cputime_sample(from_user);
+    if (cpu->id == 0) {                       /* one clock: only the boot CPU counts ticks */
         ticks++;
+        if (ticks % (5 * HZ) == 0) {
+            /* Fixed point e^(-5 seconds / window), for 1, 5 and 15 minutes. */
+            static const unsigned decay[] = {1884, 2014, 2037};
+            unsigned active = proc_counts().running * 2048;
+            for (int i = 0; i < 3; i++)
+                proc_loadavg[i] = (proc_loadavg[i] * decay[i] + active * (2048 - decay[i]) + 1024) / 2048;
+        }
         wakeup((void *)&ticks);
         futex_timeouts();
         for (int i = 0; i < NPROC; i++) {
@@ -515,18 +589,23 @@ int proc_sigreturn(struct trapframe *tf) {
 }
 
 static struct mm *fork_mm(struct mm *pm) {
+    if (pmm_free_count() < user_frame_headroom()) return 0;
     struct mm *cm = kmalloc(sizeof *cm);
     if (!cm) return 0;
     memset(cm, 0, sizeof *cm); cm->refs = 1;
     cm->root = arch_aspace_new();
     if (!cm->root) { kfree(cm); return 0; }
     cm->brk_start = pm->brk_start; cm->brk_end = pm->brk_end; cm->mmap_next = pm->mmap_next;
+    cm->arg_start = pm->arg_start; cm->arg_end = pm->arg_end; cm->env_end = pm->env_end;
+    cm->code_start = pm->code_start; cm->code_end = pm->code_end; cm->stack_start = pm->stack_start;
+    cm->data_start = pm->data_start; cm->data_end = pm->data_end;
     for (int i = 0; i < pm->nvma; i++) {
         if (pm->vma[i].dev) continue;
         cm->vma[cm->nvma++] = pm->vma[i];
         for (uintptr_t a = pm->vma[i].start; a < pm->vma[i].end; a += PAGE_SIZE) {
             uintptr_t src = arch_translate(pm->root, a);
             if (!src || arch_translate(cm->root, a)) continue;
+            if (pmm_free_count() < user_frame_headroom()) goto fork_fail;
             int prot = arch_page_prot(pm->root, a);
             if (pm->vma[i].anon == ANON_SHARED) {
                 if (pmm_retain(src)) goto fork_fail;
@@ -569,11 +648,13 @@ static int fork_child(struct trapframe *tf, uintptr_t stack, int vfork) {
     for (int i = 0; i < NOFILE; i++) if (cur->ft->f[i]) c->ft->f[i] = file_dup(cur->ft->f[i]);
     c->cloexec = cur->cloexec;
     strlcpy(c->cwd, cur->cwd, sizeof c->cwd);
+    strlcpy(c->exe, cur->exe, sizeof c->exe);
     memcpy(c->sigactions, cur->sigactions, sizeof c->sigactions);
     c->sigmask = cur->sigmask;
     memcpy(c->name, cur->name, sizeof c->name);
     c->umask = cur->umask; c->pgid = cur->pgid; c->ppid = cur->pid;
     c->sid = cur->sid; c->ctty = cur->ctty;
+    c->fsuid = cur->fsuid; c->fsgid = cur->fsgid;
     c->driver_bootstrap = cur->is_driver_loader;
     arch_uctx_save(&cur->uctx);
     c->uctx = cur->uctx;
@@ -583,6 +664,7 @@ static int fork_child(struct trapframe *tf, uintptr_t stack, int vfork) {
     c->vfork_waiting = vfork;
     int pid = c->pid;
     c->state = P_RUNNABLE;
+    proc_created++;
     sched_kick();
     while (vfork && c->pid == pid && c->vfork_waiting && !cur->killed)
         sleep_on(&c->vfork_waiting);
@@ -635,6 +717,17 @@ void proc_exit(int wstatus) {
         }
     }
     p->exit_status = wstatus;
+    if (p->is_thread) {
+        cputime_kernel();
+        struct proc *leader = proc_find(p->tgid);
+        if (leader) {
+            leader->user_time += p->user_time;
+            leader->system_time += p->system_time;
+            leader->child_user_time += p->child_user_time;
+            leader->child_system_time += p->child_system_time;
+            p->user_time = p->system_time = p->child_user_time = p->child_system_time = 0;
+        }
+    }
     if (was_init || p->is_thread) p->ppid = 0;
     p->state = P_ZOMBIE;
     vfork_done(p);
@@ -669,6 +762,8 @@ int proc_wait(int pid, uintptr_t ustatus, int options) {
             if (q->state == P_ZOMBIE) {
                 int id = q->pid;
                 if (ustatus && mm_copyout(cur->mm, ustatus, &q->exit_status, sizeof q->exit_status)) return -EFAULT;
+                cur->child_user_time += q->user_time + q->child_user_time;
+                cur->child_system_time += q->system_time + q->child_system_time;
                 q->state = P_UNUSED;
                 return id;
             }
@@ -721,6 +816,7 @@ int proc_thread(struct trapframe *tf, unsigned long flags, uintptr_t stack, uint
 #define AT_CLKTCK 17
 #define AT_SECURE 23
 #define AT_RANDOM 25
+#define AT_EXECFN 31
 #define AT_BASE 7
 #define ET_EXEC 2
 #define ET_DYN 3
@@ -763,7 +859,7 @@ static int elf_header_ok(const struct ehdr *eh, size_t sz) {
 /* Map every PT_LOAD segment at bias+vaddr.  *hi receives the end of the highest segment and
  * *phdr_va the address of the program headers when they sit inside a loaded segment (AT_PHDR). */
 static int load_segments(struct mm *nm, const uint8_t *img, size_t sz, const struct ehdr *eh,
-                         uintptr_t bias, uintptr_t *hi, uintptr_t *phdr_va) {
+                         uintptr_t bias, uintptr_t *hi, uintptr_t *phdr_va, int executable) {
     uintptr_t limit = USER_STACK_TOP - STACK_SIZE * 4;
     if (eh->entry >= limit - bias) return -ENOEXEC;
     uintptr_t entry = eh->entry + bias;
@@ -783,6 +879,14 @@ static int load_segments(struct mm *nm, const uint8_t *img, size_t sz, const str
         uintptr_t end = va + ph->memsz;
         int prot = ((ph->flags & PF_R) ? VM_READ : 0) | ((ph->flags & PF_W) ? VM_WRITE : 0) |
                    ((ph->flags & PF_X) ? VM_EXEC : 0);
+        if (executable && (prot & VM_EXEC)) {
+            if (!nm->code_start) nm->code_start = va;
+            nm->code_end = end;
+        }
+        if (executable && (prot & VM_WRITE)) {
+            if (!nm->data_start) nm->data_start = va;
+            nm->data_end = end;
+        }
         uintptr_t first = PGDN(va);
         int r;
         if (*hi > first) {
@@ -819,7 +923,7 @@ static int load_interp(struct mm *nm, const char *path, uintptr_t *entry) {
     uintptr_t hi = 0, phdr_va = 0;
     if (!elf_header_ok(eh, sz) || eh->type != ET_DYN) r = -ENOEXEC;
     else {
-        r = load_segments(nm, img, sz, eh, INTERP_BASE, &hi, &phdr_va);
+        r = load_segments(nm, img, sz, eh, INTERP_BASE, &hi, &phdr_va, 0);
         if (!r) *entry = INTERP_BASE + eh->entry;
     }
     node_data_put(n);
@@ -830,10 +934,12 @@ extern const uint8_t _driver_loader_start[], _driver_loader_end[];
 extern const uint8_t _hid_server_start[], _hid_server_end[];
 extern const uint8_t _fb_server_start[], _fb_server_end[];
 
+static int exec_image(struct proc *p, const char *path, char **argv, char **envp,
+                      struct trapframe *tf, const char *execfn, unsigned depth);
+
 /* #!interp [optarg]: run the interpreter with the script path as the next argument. */
 static int proc_exec_script(struct proc* p, const char* script, struct node *image,
-    char** argv, char** envp, struct trapframe* tf) {
-    static int depth;                       /* nested #! lines: stop at a small limit */
+    char** argv, char** envp, struct trapframe* tf, const char *execfn, unsigned depth) {
     if (depth >= 4) { node_data_put(image); return -ENOEXEC; }
 
     char* line = kmalloc(PATH_MAX);
@@ -869,15 +975,18 @@ static int proc_exec_script(struct proc* p, const char* script, struct node *ima
     for (int i = 1; i < argc; i++) nv[k++] = argv[i];
     nv[k] = 0;
 
-    depth++;
-    int r = proc_exec(p, interp, nv, envp, tf);
-    depth--;
+    int r = exec_image(p, interp, nv, envp, tf, execfn, depth + 1);
     kfree(nv);
     kfree(line);
     return r;
 }
 
 int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct trapframe *tf) {
+    return exec_image(p, path, argv, envp, tf, path, 0);
+}
+
+static int exec_image(struct proc *p, const char *path, char **argv, char **envp,
+                      struct trapframe *tf, const char *execfn, unsigned depth) {
     char abs[PATH_MAX];
     int r;
     int boot_loader = p != cur && p->is_driver_loader;
@@ -907,7 +1016,7 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
         sz = n->size;
     }
     if (image_node && sz >= 2 && img[0] == '#' && img[1] == '!')
-        return proc_exec_script(p, abs, image_node, argv, envp, tf);
+        return proc_exec_script(p, abs, image_node, argv, envp, tf, execfn, depth);
     const struct ehdr *eh = (const void *)img;
     if (!elf_header_ok(eh, sz) || (eh->type != ET_EXEC && eh->type != ET_DYN)) {
         r = -ENOEXEC;
@@ -921,7 +1030,7 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     if (!nm->root) { r = -ENOMEM; goto fail; }
     uintptr_t bias = eh->type == ET_DYN ? PIE_BASE : 0;
     uintptr_t hi = 0, phdr_va = 0, interp_base = 0;
-    if ((r = load_segments(nm, img, sz, eh, bias, &hi, &phdr_va))) goto fail;
+    if ((r = load_segments(nm, img, sz, eh, bias, &hi, &phdr_va, 1))) goto fail;
     uintptr_t entry = eh->entry + bias;
     for (int i = 0; i < eh->phnum; i++) {                /* PT_INTERP: start in the dynamic loader instead */
         const struct phdr *ph = (const void *)(img + eh->phoff + i * sizeof *ph);
@@ -944,13 +1053,19 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     kernel_random_fill(&placement, sizeof placement);
     nm->mmap_next += (placement & 0xffff) * PAGE_SIZE;
 
-    int argc = 0, envc = 0; size_t S = 0;
+    size_t execfn_size = strlen(execfn) + 1;
+    int argc = 0, envc = 0; size_t S = execfn_size;
     while (argv && argv[argc]) S += strlen(argv[argc++]) + 1;
     while (envp && envp[envc]) S += strlen(envp[envc++]) + 1;
-    const int naux = 15;
-    size_t W = 1 + (argc + 1) + (envc + 1) + 2 * naux;
     uintptr_t top = USER_STACK_TOP, strb = top - S, rndp = (strb - 16) & ~15UL;
-    uintptr_t sp = (rndp - W * sizeof(exec_word)) & ~15UL;
+    exec_word aux[][2] = {
+        {AT_PHDR, phdr_va}, {AT_PHENT, sizeof(struct phdr)}, {AT_PHNUM, eh->phnum}, {AT_PAGESZ, PAGE_SIZE},
+        {AT_BASE, interp_base}, {AT_ENTRY, eh->entry + bias}, {AT_UID, 0}, {AT_EUID, 0}, {AT_GID, 0}, {AT_EGID, 0},
+        {AT_SECURE, 0}, {AT_RANDOM, rndp}, {AT_EXECFN, top - execfn_size},
+        {AT_CLKTCK, HZ}, {AT_HWCAP, AUX_HWCAP}, {AT_NULL, 0},
+    };
+    size_t vector_bytes = (1 + (argc + 1) + (envc + 1)) * sizeof(exec_word) + sizeof aux;
+    uintptr_t sp = (rndp - vector_bytes) & ~15UL;
     size_t total = top - sp;
     if (total > STACK_SIZE) { r = -ENOMEM; goto fail; }
     uint8_t *buf = kmalloc(total);
@@ -958,23 +1073,22 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     memset(buf, 0, total);
     exec_word *w = (exec_word *)buf;
     uintptr_t sa = strb; size_t k = 0;
+    nm->arg_start = sa;
+    nm->stack_start = sp;
     w[k++] = argc;
     for (int i = 0; i < argc; i++) { w[k++] = sa; size_t l = strlen(argv[i]) + 1; memcpy(buf + (sa - sp), argv[i], l); sa += l; }
+    nm->arg_end = sa;
     w[k++] = 0;
     for (int i = 0; i < envc; i++) { w[k++] = sa; size_t l = strlen(envp[i]) + 1; memcpy(buf + (sa - sp), envp[i], l); sa += l; }
+    nm->env_end = sa;
     w[k++] = 0;
+    memcpy(buf + (sa - sp), execfn, execfn_size);
     /* AT_RANDOM: 16 bytes for the libc stack guard and pointer-mangling seeds.  Always provided;
      * the kernel generator never fails, so glibc/musl no longer fault on a missing pointer. */
     uint64_t random[2];
     kernel_random_fill(random, sizeof random);
     memcpy(buf + (rndp - sp), random, sizeof random);
-    exec_word aux[][2] = {
-        {AT_PHDR, phdr_va}, {AT_PHENT, sizeof(struct phdr)}, {AT_PHNUM, eh->phnum}, {AT_PAGESZ, PAGE_SIZE},
-        {AT_BASE, interp_base}, {AT_ENTRY, eh->entry + bias}, {AT_UID, 0}, {AT_EUID, 0}, {AT_GID, 0}, {AT_EGID, 0},
-        {AT_SECURE, 0}, {AT_RANDOM, rndp},
-        {AT_CLKTCK, HZ}, {AT_HWCAP, AUX_HWCAP}, {AT_NULL, 0},
-    };
-    for (int i = 0; i < naux; i++) { w[k++] = aux[i][0]; w[k++] = aux[i][1]; }
+    memcpy(&w[k], aux, sizeof aux);
     if (image_node) {
         node_data_put(image_node);
         image_node = 0;
@@ -1006,6 +1120,7 @@ int proc_exec(struct proc *p, const char *path, char **argv, char **envp, struct
     if (p == cur) arch_uctx_restore(&p->uctx);
     const char *base = strrchr(abs, '/');
     strlcpy(p->name, base ? base + 1 : abs, sizeof p->name);
+    strlcpy(p->exe, abs, sizeof p->exe);
     vfork_done(p);
     return 0;
 fail:
@@ -1048,6 +1163,7 @@ static int spawn_process(const char *path, char **argv, char **envp, const char 
     p->tf = arch_kstack_setup((uintptr_t)p->kstack + KSTACK_SIZE, &p->ksp, &tf);
     if (!as_loader) strlcpy(p->name, as_init ? "init" : "sh", sizeof p->name);
     p->state = P_RUNNABLE;
+    proc_created++;
     if (as_init) init_pid = p->pid;
     sched_kick();
     return p->pid;

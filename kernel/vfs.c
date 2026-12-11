@@ -11,6 +11,9 @@
 static struct node **nodes;
 static uint32_t next_ino = 1;
 static const char *root_fstype = "rootfs";
+static unsigned long root_flags;
+static unsigned long proc_flags = VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
+static char proc_source[PATH_MAX] = "proc";
 
 /* Only idle, clean disk buffers are on this list, oldest first. The VFS and
  * heap use the kernel lock. Reclaim only frees heap blocks and never does I/O. */
@@ -70,6 +73,33 @@ static struct tmp_mount *tmp_mount_for(const char *path) {
     for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; i++)
         if (mounts[i].target[0] && at_or_under(path, mounts[i].target)) return &mounts[i];
     return 0;
+}
+
+int vfs_readonly(const struct node *n) {
+    return n->readonly || (!n->mount && (root_flags & VFS_MS_RDONLY));
+}
+
+int vfs_emergency_remount(void) {
+    int r = persist_sync_all();
+    if (!r && !strcmp(root_fstype, "ext4")) root_flags |= VFS_MS_RDONLY;
+    return r;
+}
+
+int vfs_readlink(const struct node *n, char *target) {
+    if (!S_ISLNK(n->mode)) return -EINVAL;
+    if (n->proc_kind) return procfs_readlink(n, target);
+    if (n->size >= PATH_MAX) return -ENAMETOOLONG;
+    memcpy(target, n->data, n->size);
+    target[n->size] = 0;
+    return n->size;
+}
+
+int vfs_proc_access(const struct node *n, int mode) {
+    if (mode & 2) {
+        if (proc_flags & VFS_MS_RDONLY) return -EROFS;
+        if (n->proc_kind != PROCFS_TRIGGER || !sysrq_allowed()) return -EACCES;
+    }
+    return (mode & ~(n->mode >> 6) & 7) ? -EACCES : 0;
 }
 
 int vfs_ready(void) { return nodes != 0; }
@@ -213,25 +243,20 @@ int vfs_resolve(const char *in, int follow_last, char *out) {
         if (rl > 1) res[rl++] = '/';
         memcpy(res + rl, p, len); res[rl + len] = 0;
         p = e;
-        if (!refreshed_proc && !strcmp(res, "/proc")) {
-            procfs_refresh();
+        if (!refreshed_proc && rl == sizeof("/proc/") - 1 &&
+            !strncmp(res, "/proc/", rl) && res[rl] >= '0' && res[rl] <= '9') {
+            procfs_refresh_pids();
             refreshed_proc = 1;
         }
         const char *q = p; while (*q == '/') q++;
         int last = (*q == 0);
         int trailing_slash = last && q != p;
         struct node *n = node_find(res);
-        if (n && S_ISLNK(n->mode) && (!last || follow_last)) {
+        if (n && S_ISLNK(n->mode) && (!last || follow_last || trailing_slash)) {
             if (++links > 16) return -ELOOP;
             char tgt[PATH_MAX];
-            if (n->size >= sizeof tgt) return -ENAMETOOLONG;
-            if (cur && !strcmp(res, "/proc/self")) {
-                ksnprintf(tgt, sizeof tgt, "%d", cur->tgid);
-            } else {
-                memcpy(tgt, n->data, n->size);
-                tgt[n->size] = 0;
-            }
-            size_t tl = strlen(tgt);
+            int tl = vfs_readlink(n, tgt);
+            if (tl < 0) return tl;
             if (!tl) return -ENOENT;
             if (tgt[0] == '/') strlcpy(res, "/", sizeof res); else pop_comp(res);
             strlcpy(nw, tgt, sizeof nw);
@@ -307,7 +332,7 @@ int vfs_copy_contents(struct node *dst, struct node *src) {
 }
 
 int vfs_truncate(struct node *n, size_t size) {
-    if (n->readonly) return -EROFS;
+    if (vfs_readonly(n)) return -EROFS;
     if (S_ISDIR(n->mode)) return -EISDIR;
     if ((n->mode & S_IFMT) != S_IFREG) return -EINVAL;
     if (size > n->size) {
@@ -398,6 +423,7 @@ int file_close(struct file *f) {
         wakeup(f->pipe);
         if (!f->pipe->readers && !f->pipe->writers) kfree(f->pipe);
     }
+    kfree(f->proc_data);
     kfree(f);
     return r;
 }
@@ -419,7 +445,7 @@ int vfs_open(const char *path, int flags, int mode, struct file **out) {
         strlcpy(par, abs, sizeof par); pop_comp(par);
         struct node *pn = node_find(par);
         if (!pn || !S_ISDIR(pn->mode)) return -ENOENT;
-        if (pn->readonly) return -EROFS;
+        if (vfs_readonly(pn)) return -EROFS;
         n = node_create(abs, S_IFREG | (mode & ~(cur ? cur->umask : 022) & 0777));
         if (!n) return -ENOMEM;
         created = 1;
@@ -427,13 +453,18 @@ int vfs_open(const char *path, int flags, int mode, struct file **out) {
     if (S_ISLNK(n->mode) && !(flags & O_PATH)) return -ELOOP;
     if ((flags & O_DIRECTORY) && !S_ISDIR(n->mode)) return -ENOTDIR;
     if (S_ISDIR(n->mode) && (flags & O_ACCMODE)) return -EISDIR;
-    if (n->readonly && ((flags & O_ACCMODE) || (flags & O_TRUNC))) return -EROFS;
+    if (n->proc_kind == PROCFS_TRIGGER && !(flags & O_PATH)) {
+        if ((flags & O_ACCMODE) != 1) return -EACCES;
+        r = vfs_proc_access(n, 2);
+        if (r) return r;
+    } else if ((n->readonly || (!n->dev && vfs_readonly(n))) &&
+               ((flags & O_ACCMODE) || (flags & O_TRUNC))) return -EROFS;
     struct file *f = kmalloc(sizeof *f);
     if (!f) {
         if (created) node_unlink(n);
         return -ENOMEM;
     }
-    if ((flags & O_TRUNC) && (n->mode & S_IFMT) == S_IFREG) {
+    if ((flags & O_TRUNC) && !n->proc_kind && (n->mode & S_IFMT) == S_IFREG) {
         vfs_truncate(n, 0);
     }
     memset(f, 0, sizeof *f);
@@ -448,12 +479,29 @@ int vfs_open(const char *path, int flags, int mode, struct file **out) {
 }
 
 ssize_t file_read(struct file *f, void *buf, size_t n) {
+    if (f->type == F_EVENTFD) {
+        if (n < sizeof(uint64_t)) return -EINVAL;
+        while (!f->eventfd_count) {
+            if (f->flags & O_NONBLOCK) return -EAGAIN;
+            if (proc_signal_pending()) return -EINTR;
+            sleep_on(f);
+        }
+        uint64_t value = f->eventfd_semaphore ? 1 : f->eventfd_count;
+        f->eventfd_count -= value;
+        memcpy(buf, &value, sizeof value);
+        wakeup(f);
+        return sizeof value;
+    }
     if (f->type == F_PIPE_R) return pipe_read(f->pipe, buf, n);
     if (f->type == F_SOCKET) return sock_read(f, buf, n);
     if (f->type != F_NODE) return -EBADF;
     if (f->flags & O_PATH) return -EBADF;
     struct node *nd = f->node;
     if (S_ISDIR(nd->mode)) return -EISDIR;
+    if (nd->proc_kind) {
+        if ((f->flags & O_ACCMODE) == 1) return -EBADF;
+        return procfs_read(f, buf, n);
+    }
     switch (nd->dev) {
     case DEV_RANDOM: {
         kernel_random_fill(buf, n);
@@ -483,13 +531,32 @@ ssize_t file_read(struct file *f, void *buf, size_t n) {
     return n;
 }
 ssize_t file_write(struct file *f, const void *buf, size_t n) {
+    if (f->type == F_EVENTFD) {
+        if (n < sizeof(uint64_t)) return -EINVAL;
+        uint64_t value;
+        memcpy(&value, buf, sizeof value);
+        if (value == UINT64_MAX) return -EINVAL;
+        while (value > UINT64_MAX - 1 - f->eventfd_count) {
+            if (f->flags & O_NONBLOCK) return -EAGAIN;
+            if (proc_signal_pending()) return -EINTR;
+            sleep_on(f);
+        }
+        f->eventfd_count += value;
+        wakeup(f);
+        return sizeof value;
+    }
     if (f->type == F_PIPE_W) return pipe_write(f->pipe, buf, n);
     if (f->type == F_SOCKET) return sock_write(f, buf, n);
     if (f->type != F_NODE) return -EBADF;
     if (f->flags & O_PATH) return -EBADF;
     struct node *nd = f->node;
     if (S_ISDIR(nd->mode)) return -EISDIR;
-    if (nd->readonly) return -EROFS;
+    if (nd->proc_kind == PROCFS_TRIGGER) {
+        if ((f->flags & O_ACCMODE) != 1) return -EBADF;
+        if (proc_flags & VFS_MS_RDONLY) return -EROFS;
+        return sysrq_write(buf, n);
+    }
+    if (nd->readonly || (!nd->dev && vfs_readonly(nd))) return -EROFS;
     switch (nd->dev) {
     case DEV_NULL: case DEV_ZERO: case DEV_RANDOM: return n;
     case DEV_PTMX: return pty_master_write(f, buf, n);
@@ -512,6 +579,7 @@ ssize_t file_write(struct file *f, const void *buf, size_t n) {
 }
 int pipe_hangup(struct file *f) { return f->type == F_PIPE_R && !f->pipe->writers; }
 int file_readable(struct file *f) {
+    if (f->type == F_EVENTFD) return f->eventfd_count != 0;
     if (f->type == F_EPOLL) return epoll_readable(f);
     if (f->type == F_PIPE_R) return f->pipe->rd != f->pipe->wr || !f->pipe->writers;
     if (f->type == F_SOCKET) return sock_readable(f);
@@ -524,6 +592,7 @@ int file_readable(struct file *f) {
     return 1;
 }
 int file_writable(struct file *f) {
+    if (f->type == F_EVENTFD) return f->eventfd_count < UINT64_MAX - 1;
     if (f->type == F_PIPE_R || f->type == F_EPOLL) return 0;
     if (f->type == F_PIPE_W) return f->pipe->wr - f->pipe->rd < sizeof f->pipe->buf;
     if (f->type == F_SOCKET) return sock_writable(f);
@@ -545,6 +614,8 @@ static const char *child_name(const char *dir, const char *path) {
 int file_getdents(struct file *f, void *buf, size_t n) {
     if (f->type != F_NODE || !S_ISDIR(f->node->mode)) return -ENOTDIR;
     if (f->flags & O_PATH) return -EBADF;
+    if (f->node->proc_pid && !proc_find(f->node->proc_pid)) return -ESRCH;
+    if (!strcmp(f->node->path, "/proc")) procfs_refresh_pids();
     uint8_t *out = buf; size_t used = 0;
     for (;;) {
         const char *name = 0; uint32_t mode = S_IFDIR, ino = 1;
@@ -760,6 +831,10 @@ void vfs_load_cpio(const void *cpio, size_t size) {
 }
 
 void vfs_finish(void) {
+    /* procfs owns this namespace even if a root image supplied a /proc tree. */
+    for (int i = 0; i < MAXNODES; i++)
+        if (nodes[i] && at_or_under(nodes[i]->path, "/proc")) node_unlink(nodes[i]);
+    procfs_init();
     mkdev("/dev/console", DEV_TTY, TTY_SERIAL_MINOR); mkdev("/dev/ttyS0", DEV_TTY, TTY_SERIAL_MINOR);
     mkdev("/dev/tty", DEV_TTY, TTY_CTTY_MINOR); mkdev("/dev/tty0", DEV_TTY, TTY_ACTIVE_MINOR);
     for (int m = 1; m <= VT_SCREENS; m++) {
@@ -887,9 +962,6 @@ int vfs_mknod(const char *path, uint32_t mode, uint32_t device) {
 }
 
 /* ---- runtime mounts ---- */
-static unsigned long proc_flags = VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
-static char proc_source[PATH_MAX] = "proc";
-
 static int mount_number(const char *s, unsigned base, size_t *out, int size_option) {
     size_t value = 0, scale = 1;
     const char *start = s;
@@ -950,7 +1022,7 @@ int vfs_mount_pseudo(const char *target, const char *type, const char *source,
     if (!S_ISDIR(dir->mode)) return -ENOTDIR;
     if (!strcmp(type, "proc")) {
         if (strcmp(target, "/proc") || *data) return -EINVAL;
-        proc_flags = flags | VFS_MS_RDONLY | VFS_MS_NOEXEC;
+        proc_flags = (flags & ~VFS_MS_REMOUNT) | VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
         strlcpy(proc_source, source, sizeof proc_source);
         return 0;
     }
@@ -1050,6 +1122,7 @@ void vfs_statfs(const struct node *n, struct vfs_statfs *info) {
         info->blocks_free = info->blocks_available = 200000;
         info->files = 100000;
         info->files_free = 80000;
+        info->flags = root_flags & stat_flags;
     }
 }
 
@@ -1093,7 +1166,7 @@ char *vfs_mount_report(int detailed) {
     cap += 4 * strlen(proc_source);
     char *buf = kmalloc(cap);
     if (!buf) return 0;
-    size_t n = mount_line(buf, cap, detailed, 1, root_fstype, "/", root_fstype, 0);
+    size_t n = mount_line(buf, cap, detailed, 1, root_fstype, "/", root_fstype, root_flags);
     n += mount_line(buf + n, cap - n, detailed, 2, proc_source, "/proc", "proc", proc_flags);
     for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; i++)
         if (mounts[i].root)
